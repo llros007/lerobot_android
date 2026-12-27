@@ -16,6 +16,7 @@ import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import com.leneo.ipdevices.R
 import com.leneo.ipdevices.model.CameraInfo
 import com.leneo.ipdevices.net.FrameHub
 import com.leneo.ipdevices.util.JpegEncoder
@@ -339,10 +340,10 @@ class BuiltinCameraManager(
     }
 
     private fun facingLabel(facing: String, cameraId: String): String = when (facing) {
-        "back" -> "后置摄像头"
-        "front" -> "前置摄像头"
-        "external" -> "外接摄像头 $cameraId"
-        else -> "内置摄像头 $cameraId"
+        "back" -> context.getString(R.string.camera_back)
+        "front" -> context.getString(R.string.camera_front)
+        "external" -> context.getString(R.string.camera_external, cameraId)
+        else -> context.getString(R.string.camera_builtin_generic, cameraId)
     }
 
     private fun facingName(facing: Int?): String = when (facing) {

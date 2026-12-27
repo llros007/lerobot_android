@@ -123,6 +123,10 @@ class BridgeService : LifecycleService() {
         publishSnapshot()
     }
 
+    fun setDisplayMode(mode: String) {
+        hardware.updateDisplay(mode = mode)
+    }
+
     fun setFacingEnabled(facing: String, enable: Boolean) {
         CameraPrefs.setFacingEnabled(this, facing, enable)
         if (!enable) {
@@ -246,7 +250,7 @@ class BridgeService : LifecycleService() {
                 torchOn = hardware.torchOn,
                 displayMode = (hardware.displayState.value ?: HardwareControlManager.DisplayState()).mode,
             ),
-            message = if (running) "服务已启动" else "服务未启动",
+            message = getString(if (running) R.string.service_status_started else R.string.service_status_stopped),
         )
     }
 
@@ -805,30 +809,33 @@ class BridgeService : LifecycleService() {
         val ip = snap.ips.firstOrNull() ?: "127.0.0.1"
         val camRows = snap.cameras.joinToString("") { cam ->
             val url = httpUrl(snap, cam.path)
+            val st = getString(if (cam.opened) R.string.state_opened else R.string.state_closed)
             """
             <div class="card">
               <h3>${escape(cam.label)}</h3>
-              <p>状态: ${if (cam.opened) "已打开" else "未打开"} ${cam.error ?: ""}</p>
+              <p>${escape(getString(R.string.html_status_label, st))} ${escape(cam.error ?: "")}</p>
               <p><a href="${cam.path}">${escape(url)}</a></p>
             </div>
             """.trimIndent()
         }
         val serialRows = snap.serial.joinToString("") { s ->
+            val st = getString(if (s.opened) R.string.state_opened else R.string.state_closed)
             """
             <div class="card">
               <h3>${escape(s.label)}</h3>
-              <p>serial ${escape(s.serial.ifEmpty { "-" })} · TCP ${ip}:${s.tcpPort} @ ${s.baud} ${if (s.opened) "已打开" else "未打开"}</p>
+              <p>serial ${escape(s.serial.ifEmpty { "-" })} · TCP ${ip}:${s.tcpPort} @ ${s.baud} ${escape(st)}</p>
               <pre>socat pty,link=/tmp/ttyAndroid,raw,echo=0 tcp:$ip:${s.tcpPort}</pre>
             </div>
             """.trimIndent()
         }
+        val sensorState = getString(if (snap.features.sensorsEnabled) R.string.state_enabled else R.string.state_disabled)
         return """
             <!doctype html>
-            <html lang="zh">
+            <html lang="${getString(R.string.html_lang)}">
             <head>
               <meta charset="utf-8"/>
               <meta name="viewport" content="width=device-width, initial-scale=1"/>
-              <title>LeNeo 设备桥</title>
+              <title>${escape(getString(R.string.app_title))}</title>
               <style>
                 body { font-family: sans-serif; background:#0b1220; color:#e8eef7; margin:0; padding:24px; }
                 a { color:#3ddc97; margin-right: 12px; }
@@ -838,25 +845,25 @@ class BridgeService : LifecycleService() {
               </style>
             </head>
             <body>
-              <h1>LeNeo 设备桥</h1>
+              <h1>${escape(getString(R.string.app_title))}</h1>
               <p>HTTP :${snap.httpPort} &nbsp; IP: ${snap.ips.joinToString()}</p>
               <p>
                 <a href="/info.json">info.json</a>
                 <a href="/config">config</a>
                 <a href="/cam/config">cam/config</a>
               </p>
-              <h2>摄像头</h2>
+              <h2>${escape(getString(R.string.html_cameras))}</h2>
               $camRows
-              <h2>传感器 (${snap.features.sensorCount})</h2>
+              <h2>${escape(getString(R.string.html_sensors, snap.features.sensorCount))}</h2>
               <div class="card">
-                <p>状态: ${if (snap.features.sensorsEnabled) "已启用" else "已关闭"}</p>
+                <p>${escape(getString(R.string.html_status_label, sensorState))}</p>
                 <p>
                   <a href="/sensors/list">/sensors/list</a>
                   <a href="/sensors">/sensors</a>
                   <a href="/sensors/stream?hz=20">/sensors/stream</a>
                 </p>
               </div>
-              <h2>音频与硬件控制</h2>
+              <h2>${escape(getString(R.string.html_audio_controls))}</h2>
               <div class="card">
                 <p>
                   <a href="/audio/mic.wav">/audio/mic.wav</a>
@@ -866,7 +873,7 @@ class BridgeService : LifecycleService() {
                   <a href="/display">/display</a>
                 </p>
               </div>
-              <h2>串口</h2>
+              <h2>${escape(getString(R.string.html_serial))}</h2>
               $serialRows
             </body>
             </html>

@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">设备桥</string>
+    <string name="app_title">LeNeo 设备桥</string>
+    <string name="app_subtitle">把手机摄像头、传感器、音频、USB 摄像头与串口转发到局域网，供 Termux / ROS2 / LeRobot 使用。</string>
+    <string name="app_subtitle_land">摄像头、传感器、音频与 USB 串口转发到局域网。</string>
+    <string name="service_running">设备桥正在运行</string>
+    <string name="service_channel">设备桥服务</string>
+    <string name="service_toggle_title">后台转发服务</string>
+    <string name="service_status_running">服务运行中</string>
+    <string name="service_status_started">服务已启动</string>
+    <string name="service_status_stopped">服务未启动</string>
+    <string name="service_start_failed">服务启动失败：%1$s</string>
+    <string name="status_local_stopped">服务未启动\n本机 IP: %1$s\n启动后 Termux 可用 http://127.0.0.1:8080</string>
+    <string name="status_console">控制台: %1$s</string>
+    <string name="status_streams">拉流: /cam/back/mjpeg  /cam/front/mjpeg  /uvc/mjpeg</string>
+    <string name="status_error">错误: %1$s</string>
+
+    <string name="section_builtin_cameras">内置摄像头</string>
+    <string name="section_builtin_cameras_desc">开关只表示允许被远程客户端打开。服务启动和插入设备时只做识别，不会立刻开摄像头。</string>
+    <string name="section_builtin_cameras_desc_land">开关只表示允许被打开，不会立刻开摄像头。</string>
+    <string name="camera_back">后置摄像头</string>
+    <string name="camera_front">前置摄像头</string>
+    <string name="camera_external">外接摄像头 %1$s</string>
+    <string name="camera_builtin_generic">内置摄像头 %1$s</string>
+    <string name="camera_back_not_found">未检测到后置摄像头</string>
+    <string name="camera_front_not_found">未检测到前置摄像头</string>
+    <string name="camera_path_disabled">%1$s  · 已禁用</string>
+    <string name="camera_path_streaming">%1$s  · 拉流中</string>
+    <string name="camera_path_on_demand">%1$s  · 按需打开</string>
+    <string name="state_streaming">拉流中</string>
+    <string name="state_on_demand">按需打开</string>
+    <string name="state_opened">已打开</string>
+    <string name="state_closed">未打开</string>
+    <string name="state_waiting">等待连接</string>
+    <string name="state_enabled">已启用</string>
+    <string name="state_disabled">已关闭</string>
+
+    <string name="section_features">功能模块开关</string>
+    <string name="section_features_desc">按需开启传感器、音频、硬件控制、USB 摄像头或串口；也可通过 /config 远程切换。</string>
+    <string name="feature_sensors_title">传感器 (%1$d)</string>
+    <string name="feature_sensors_sub_active">/sensors · /sensors/stream · 采集中</string>
+    <string name="feature_sensors_sub_idle">/sensors · /sensors/stream · 按需采集</string>
+    <string name="feature_audio_title">音频</string>
+    <string name="feature_audio_sub">/audio/mic.wav · /audio/play · /audio/tts</string>
+    <string name="feature_controls_title">硬件控制</string>
+    <string name="feature_controls_sub">/torch · /vibrate · /display · /eyes</string>
+    <string name="feature_location_title">定位 (GNSS)</string>
+    <string name="feature_location_sub">按需附加 GPS / 网络位置到 /sensors</string>
+    <string name="feature_uvc_title">USB 摄像头 (UVC)</string>
+    <string name="feature_uvc_sub">外接 USB 摄像头转发（不需要可关闭）</string>
+    <string name="feature_serial_title">USB 串口</string>
+    <string name="feature_serial_sub">USB-UART 转 TCP（不需要可关闭）</string>
+    <string name="feature_boot_title">开机自启</string>
+    <string name="feature_boot_sub">设备重启后自动启动后台桥接服务</string>
+
+    <string name="section_uvc">USB 摄像头 (UVC)</string>
+    <string name="section_serial">USB 串口</string>
+    <string name="label_baud">波特率</string>
+    <string name="label_tcp_port">TCP 端口</string>
+    <string name="hint_not_detected">未检测到</string>
+    <string name="hint_module_disabled">已关闭（可在上方模块开关启用）</string>
+    <string name="hint_no_serial">未检测到 USB 串口。插入 CH340 / CP2102 / FTDI / CDC 后点刷新。</string>
+    <string name="serial_reading">读取中（需 USB 权限）</string>
+    <string name="serial_waiting">已识别，等待连接</string>
+
+    <string name="btn_refresh">刷新设备 / 申请 USB 权限</string>
+    <string name="btn_battery">忽略电池优化（建议）</string>
+    <string name="footer_note">Termux 同一台手机可直接访问 http://127.0.0.1:8080 。电脑或 ROS2 请用上方 IP。串口按芯片 serial 区分，TCP 端口可在 9000–9010 选择。</string>
+    <string name="footer_note_land">同一台手机用 http://127.0.0.1:8080 。电脑用左侧 IP。串口 TCP 端口在 9000–9010，按接入顺序分配。</string>
+
+    <string name="err_usb_permission_denied">USB 权限被拒绝</string>
+    <string name="err_tcp_port_in_use">TCP %1$d 已被其它串口占用</string>
+
+    <string name="html_lang">zh</string>
+    <string name="html_status_label">状态: %1$s</string>
+    <string name="html_cameras">摄像头</string>
+    <string name="html_sensors">传感器 (%1$d)</string>
+    <string name="html_audio_controls">音频与硬件控制</string>
+    <string name="html_serial">串口</string>
+</resources>

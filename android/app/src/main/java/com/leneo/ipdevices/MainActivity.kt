@@ -118,6 +118,9 @@ class MainActivity : AppCompatActivity() {
             CameraPrefs.setFacingEnabled(this, "front", checked)
             service?.setFacingEnabled("front", checked)
         }
+        binding.blackoutView.setOnClickListener {
+            service?.setDisplayMode("auto")
+        }
 
         handleLaunchIntent(intent)
         renderLocal()
@@ -189,7 +192,7 @@ class MainActivity : AppCompatActivity() {
             updatingUi = true
             binding.switchService.isChecked = false
             updatingUi = false
-            binding.txtStatus.text = "服务启动失败：${e.message ?: e.javaClass.simpleName}"
+            binding.txtStatus.text = getString(R.string.service_start_failed, e.message ?: e.javaClass.simpleName)
         }
     }
 
@@ -279,7 +282,7 @@ class MainActivity : AppCompatActivity() {
         fillCameras(
             binding.listUvc,
             snap.cameras.filter { it.kind == "uvc" },
-            emptyHint = if (snap.features.uvcEnabled) "未检测到" else "已关闭（可在上方模块开关启用）",
+            emptyHint = if (snap.features.uvcEnabled) getString(R.string.hint_not_detected) else getString(R.string.hint_module_disabled),
         )
         fillSerial(snap.serial, snap.features.serialEnabled)
         val idx = baudRates.indexOf(snap.serial.firstOrNull()?.baud ?: 1_000_000)
@@ -289,7 +292,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderLocal() {
         val ips = NetworkUtils.ipv4Addresses(this).ifEmpty { listOf("127.0.0.1") }
-        binding.txtStatus.text = "服务未启动\n本机 IP: ${ips.joinToString()}\n启动后 Termux 可用 http://127.0.0.1:8080"
+        binding.txtStatus.text = getString(R.string.status_local_stopped, ips.joinToString())
         bindFacingSwitches(null)
         fillFeatures(
             FeatureStatus(
@@ -311,13 +314,17 @@ class MainActivity : AppCompatActivity() {
         val container = binding.listFeatures
         container.removeAllViews()
         val rows = listOf(
-            Triple("sensors", "传感器 / Sensors (${f.sensorCount})", "/sensors · /sensors/stream" + if (f.sensorListening) " · 采集中" else " · 按需采集") to f.sensorsEnabled,
-            Triple("audio", "音频 / Audio", "/audio/mic.wav · /audio/play · /audio/tts") to f.audioEnabled,
-            Triple("controls", "硬件控制 / Controls", "/torch · /vibrate · /display · /eyes") to f.controlsEnabled,
-            Triple("location", "定位 / GNSS Location", "按需附加 GPS / 网络位置到 /sensors") to f.locationEnabled,
-            Triple("uvc", "USB 摄像头 (UVC)", "外接 USB 摄像头转发（不需要可关闭）") to f.uvcEnabled,
-            Triple("serial", "USB 串口 / Serial", "USB-UART 转 TCP（不需要可关闭）") to f.serialEnabled,
-            Triple("start_on_boot", "开机自启 / Start on Boot", "设备重启后自动启动后台桥接服务") to f.startOnBoot,
+            Triple(
+                "sensors",
+                getString(R.string.feature_sensors_title, f.sensorCount),
+                getString(if (f.sensorListening) R.string.feature_sensors_sub_active else R.string.feature_sensors_sub_idle),
+            ) to f.sensorsEnabled,
+            Triple("audio", getString(R.string.feature_audio_title), getString(R.string.feature_audio_sub)) to f.audioEnabled,
+            Triple("controls", getString(R.string.feature_controls_title), getString(R.string.feature_controls_sub)) to f.controlsEnabled,
+            Triple("location", getString(R.string.feature_location_title), getString(R.string.feature_location_sub)) to f.locationEnabled,
+            Triple("uvc", getString(R.string.feature_uvc_title), getString(R.string.feature_uvc_sub)) to f.uvcEnabled,
+            Triple("serial", getString(R.string.feature_serial_title), getString(R.string.feature_serial_sub)) to f.serialEnabled,
+            Triple("start_on_boot", getString(R.string.feature_boot_title), getString(R.string.feature_boot_sub)) to f.startOnBoot,
         )
         rows.forEach { (meta, checked) ->
             val (key, title, subtitle) = meta
@@ -401,16 +408,16 @@ class MainActivity : AppCompatActivity() {
         val backOpen = snap?.cameras?.any { it.kind == "builtin" && it.facing == "back" && it.opened } == true
         val frontOpen = snap?.cameras?.any { it.kind == "builtin" && it.facing == "front" && it.opened } == true
         binding.txtBackPath.text = when {
-            !facings.contains("back") -> "未检测到后置摄像头"
-            !CameraPrefs.backEnabled(this) -> "/cam/back/mjpeg  · 已禁用"
-            backOpen -> "/cam/back/mjpeg  · Ubuntu 拉流中"
-            else -> "/cam/back/mjpeg  · 按需打开"
+            !facings.contains("back") -> getString(R.string.camera_back_not_found)
+            !CameraPrefs.backEnabled(this) -> getString(R.string.camera_path_disabled, "/cam/back/mjpeg")
+            backOpen -> getString(R.string.camera_path_streaming, "/cam/back/mjpeg")
+            else -> getString(R.string.camera_path_on_demand, "/cam/back/mjpeg")
         }
         binding.txtFrontPath.text = when {
-            !facings.contains("front") -> "未检测到前置摄像头"
-            !CameraPrefs.frontEnabled(this) -> "/cam/front/mjpeg  · 已禁用"
-            frontOpen -> "/cam/front/mjpeg  · Ubuntu 拉流中"
-            else -> "/cam/front/mjpeg  · 按需打开"
+            !facings.contains("front") -> getString(R.string.camera_front_not_found)
+            !CameraPrefs.frontEnabled(this) -> getString(R.string.camera_path_disabled, "/cam/front/mjpeg")
+            frontOpen -> getString(R.string.camera_path_streaming, "/cam/front/mjpeg")
+            else -> getString(R.string.camera_path_on_demand, "/cam/front/mjpeg")
         }
         updatingUi = previous
     }
@@ -424,37 +431,37 @@ class MainActivity : AppCompatActivity() {
     private fun buildStatus(snap: BridgeSnapshot): String {
         val ip = snap.ips.joinToString()
         val lines = mutableListOf(
-            if (snap.running) "服务运行中" else "服务未启动",
+            getString(if (snap.running) R.string.service_status_running else R.string.service_status_stopped),
             "IP: $ip",
-            "控制台: http://${snap.ips.first()}:${snap.httpPort}/",
+            getString(R.string.status_console, "http://${snap.ips.first()}:${snap.httpPort}/"),
             "info: http://${snap.ips.first()}:${snap.httpPort}/info.json",
-            "拉流: /cam/back/mjpeg  /cam/front/mjpeg  /uvc/mjpeg",
+            getString(R.string.status_streams),
         )
         val host = "http://${snap.ips.first()}:${snap.httpPort}"
         val listedCams = if (landscape()) snap.cameras else snap.cameras.filter { it.opened }
         listedCams.forEach { cam ->
             val state = when {
                 cam.error != null -> cam.error
-                cam.opened -> "拉流中"
-                else -> "按需打开"
+                cam.opened -> getString(R.string.state_streaming)
+                else -> getString(R.string.state_on_demand)
             }
             lines += "${cam.label} [$state]: $host${cam.path}"
         }
         val listedSerial = if (landscape()) snap.serial else snap.serial.filter { it.opened }
         listedSerial.forEach {
-            val state = if (it.opened) "已打开" else "等待连接"
+            val state = getString(if (it.opened) R.string.state_opened else R.string.state_waiting)
             val serial = it.serial.ifEmpty { "-" }
             lines += "${it.label} [$state] serial $serial VID:PID ${it.vid.toString(16)}:${it.pid.toString(16)} tcp://${snap.ips.first()}:${it.tcpPort} @ ${it.baud}"
         }
-        snap.cameras.mapNotNull { it.error }.forEach { lines += "错误: $it" }
-        snap.serial.mapNotNull { it.error }.forEach { lines += "错误: $it" }
+        snap.cameras.mapNotNull { it.error }.forEach { lines += getString(R.string.status_error, it) }
+        snap.serial.mapNotNull { it.error }.forEach { lines += getString(R.string.status_error, it) }
         return lines.joinToString("\n")
     }
 
     private fun landscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    private fun fillCameras(container: LinearLayout, cams: List<CameraInfo>, emptyHint: String? = "未检测到") {
+    private fun fillCameras(container: LinearLayout, cams: List<CameraInfo>, emptyHint: String? = getString(R.string.hint_not_detected)) {
         container.removeAllViews()
         if (cams.isEmpty()) {
             if (emptyHint != null) container.addView(hint(emptyHint))
@@ -492,11 +499,11 @@ class MainActivity : AppCompatActivity() {
     private fun fillSerial(items: List<SerialInfo>, enabled: Boolean = true) {
         binding.listSerial.removeAllViews()
         if (!enabled) {
-            binding.listSerial.addView(hint("已关闭（可在上方模块开关启用）"))
+            binding.listSerial.addView(hint(getString(R.string.hint_module_disabled)))
             return
         }
         if (items.isEmpty()) {
-            binding.listSerial.addView(hint("未检测到 USB 串口。插入 CH340 / CP2102 / FTDI / CDC 后点刷新。"))
+            binding.listSerial.addView(hint(getString(R.string.hint_no_serial)))
             return
         }
         val ports = SerialPrefs.PORTS
@@ -506,9 +513,10 @@ class MainActivity : AppCompatActivity() {
                 setPadding(16, 12, 16, 12)
                 setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.card))
             }
-            val serialText = s.serial.ifEmpty { "读取中（需 USB 权限）" }
+            val serialText = s.serial.ifEmpty { getString(R.string.serial_reading) }
+            val stateText = getString(if (s.opened) R.string.state_opened else R.string.serial_waiting)
             row.addView(TextView(this).apply {
-                text = "${s.label}\nserial $serialText\nVID:PID ${s.vid.toString(16)}:${s.pid.toString(16)}\n${if (s.opened) "已打开" else "已识别，等待连接"} ${s.error ?: ""}"
+                text = "${s.label}\nserial $serialText\nVID:PID ${s.vid.toString(16)}:${s.pid.toString(16)}\n$stateText ${s.error ?: ""}"
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
             })
             val portRow = LinearLayout(this).apply {
@@ -517,7 +525,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, 8, 0, 0)
             }
             portRow.addView(TextView(this).apply {
-                text = "TCP 端口"
+                text = getString(R.string.label_tcp_port)
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
             })
             val spinner = Spinner(this)

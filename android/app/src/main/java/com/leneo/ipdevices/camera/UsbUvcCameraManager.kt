@@ -15,6 +15,7 @@ import com.jiangdg.ausbc.camera.bean.CameraRequest
 import com.jiangdg.usb.USBMonitor
 import com.jiangdg.uvc.IFrameCallback
 import com.jiangdg.uvc.UVCCamera
+import com.leneo.ipdevices.R
 import com.leneo.ipdevices.model.CameraInfo
 import com.leneo.ipdevices.net.FrameHub
 import com.leneo.ipdevices.usb.UsbClassifier
@@ -108,7 +109,7 @@ class UsbUvcCameraManager(
 
                 override fun onCancelDev(device: UsbDevice?) {
                     device ?: return
-                    errors[device.deviceId] = "USB 权限被拒绝"
+                    errors[device.deviceId] = context.getString(R.string.err_usb_permission_denied)
                     onChanged()
                 }
             })

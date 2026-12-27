@@ -13,6 +13,7 @@ import android.os.Looper
 import android.util.Log
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.util.SerialInputOutputManager
+import com.leneo.ipdevices.R
 import com.leneo.ipdevices.model.SerialInfo
 import com.leneo.ipdevices.net.SerialTcpServer
 import com.leneo.ipdevices.usb.UsbClassifier
@@ -62,7 +63,7 @@ class UsbSerialManager(
                     openPort(device)
                 }
             } else {
-                errors[device.deviceId] = "USB 权限被拒绝"
+                errors[device.deviceId] = context.getString(R.string.err_usb_permission_denied)
                 onChanged()
             }
         }
@@ -137,7 +138,7 @@ class UsbSerialManager(
             .map { tcpPortFor(it) }
             .toSet()
         if (port in taken) {
-            errors[id] = "TCP $port 已被其它串口占用"
+            errors[id] = context.getString(R.string.err_tcp_port_in_use, port)
             onChanged()
             return
         }
