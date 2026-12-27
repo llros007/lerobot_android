@@ -95,14 +95,11 @@ from dataclasses import asdict, dataclass
 from pprint import pformat
 
 from lerobot.cameras import CameraConfig  # noqa: F401
-from lerobot.cameras.mjpeg import MjpegCameraConfig  # noqa: F401
 from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
-from lerobot.cameras.reachy2_camera import Reachy2CameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
 from lerobot.common.control_utils import sanity_check_dataset_robot_compatibility
-from lerobot.configs import parser
-from lerobot.configs.dataset import DatasetRecordConfig
+from lerobot.configs import DatasetRecordConfig, parser
 from lerobot.datasets import (
     LeRobotDataset,
     VideoEncodingManager,
@@ -111,10 +108,12 @@ from lerobot.datasets import (
     safe_stop_image_writer,
 )
 from lerobot.processor import (
+    KeyboardToBaseActionProcessorStep,
     RobotAction,
     RobotObservation,
     RobotProcessorPipeline,
     make_default_processors,
+    make_default_teleop_action_processor,
 )
 from lerobot.robots import (  # noqa: F401
     Robot,
@@ -122,18 +121,22 @@ from lerobot.robots import (  # noqa: F401
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
-    bi_xlerobot,
-    xlerobot,
+    bi_yam_follower,
+    check_control_rate,
     earthrover_mini_plus,
+    episode_ended,
     hope_jr,
     koch_follower,
+    lekiwi,
     make_robot_from_config,
     omx_follower,
     openarm_follower,
-    reachy2,
     rebot_b601_follower,
+    sim_robot,
     so_follower,
+    start_episode,
     unitree_g1 as unitree_g1_robot,
+    yam_follower,
 )
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
@@ -142,27 +145,25 @@ from lerobot.teleoperators import (  # noqa: F401
     bi_openarm_mini,
     bi_rebot_102_leader,
     bi_so_leader,
+    composite,
+    gamepad,
     homunculus,
+    keyboard,
     koch_leader,
     make_teleoperator_from_config,
     omx_leader,
     openarm_leader,
     openarm_mini,
-    reachy2_teleoperator,
     rebot_102_leader,
     so_leader,
     unitree_g1,
 )
-from lerobot.teleoperators.keyboard import KeyboardTeleop
 from lerobot.utils.constants import ACTION, OBS_STR
+from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.keyboard_input import init_keyboard_listener
-from lerobot.utils.robot_utils import precise_sleep
-from lerobot.utils.utils import (
-    init_logging,
-    log_say,
-)
+from lerobot.utils.utils import init_logging, log_say
 from lerobot.utils.visualization_utils import (
     init_visualization,
     log_visualization_data,
@@ -174,7 +175,6 @@ from lerobot.utils.visualization_utils import (
 class RecordConfig:
     robot: RobotConfig
     dataset: DatasetRecordConfig
-    # Teleoperator to control the robot (required)
     teleop: TeleoperatorConfig | None = None
     # Display all cameras on screen
     display_data: bool = False
@@ -230,7 +230,7 @@ class RecordConfig:
 @safe_stop_image_writer
 def record_loop(
     robot: Robot,
-    events: dict,
+    events: dict[str, bool],
     fps: int,
     teleop_action_processor: RobotProcessorPipeline[
         tuple[RobotAction, RobotObservation], RobotAction
@@ -242,129 +242,115 @@ def record_loop(
         RobotObservation, RobotObservation
     ],  # runs after robot
     dataset: LeRobotDataset | None = None,
-    teleop: Teleoperator | list[Teleoperator] | None = None,
-    control_time_s: int | None = None,
+    teleop: Teleoperator | None = None,
+    control_time_s: float | None = None,
     single_task: str | None = None,
     display_data: bool = False,
     display_mode: str = "rerun",
     display_compressed_images: bool = False,
-    keyboard: Teleoperator | None = None,
-):
+    timer: CycleTimer | None = None,
+) -> None:
+    """Drive the robot from the teleoperator at *fps*, optionally recording each frame.
+
+    *timer* lets a caller that runs several phases — :func:`record` records one episode
+    per call, with an unrecorded reset phase in between — keep one
+    :class:`~lerobot.utils.cycle_timer.CycleTimer` across all of them, so the cadence
+    statistics span the whole session and are reported per episode.  Without it each
+    call gets a private timer: identical pacing and identical slow-loop warnings, just
+    no end-of-run summary, since a single phase has no run to summarise.
+    """
     if dataset is not None and dataset.fps != fps:
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
+    if control_time_s is None:
+        raise ValueError("`control_time_s` is required: it is how long the loop runs.")
 
-    teleop_arm = teleop_keyboard = None
-    if isinstance(teleop, list):
-        teleop_keyboard = next((t for t in teleop if isinstance(t, KeyboardTeleop)), None)
-        teleop_arm = next(
-            (
-                t
-                for t in teleop
-                if isinstance(
-                    t,
-                    (
-                        so_leader.SO100Leader
-                        | so_leader.SO101Leader
-                        | koch_leader.KochLeader
-                        | omx_leader.OmxLeader
-                    ),
-                )
-            ),
-            None,
-        )
-
-        if not (teleop_arm and teleop_keyboard and len(teleop) == 2 and robot.name == "lekiwi_client"):
-            raise ValueError(
-                "For multi-teleop, the list must contain exactly one KeyboardTeleop and one arm teleoperator. Currently only supported for LeKiwi robot."
-            )
-
-    control_interval = 1 / fps
+    if timer is None:
+        timer = CycleTimer(fps, records_data=dataset is not None)
 
     no_action_count = 0
-    timestamp = 0
+    timestamp = 0.0
     start_episode_t = time.perf_counter()
     while timestamp < control_time_s:
-        start_loop_t = time.perf_counter()
-
+        # Checked before `tick()`: this iteration is not a control tick, so it should not
+        # be timed as one.
         if events["exit_early"]:
             events["exit_early"] = False
             break
 
-        # Get robot observation
-        obs = robot.get_observation()
+        timer.tick()
 
-        # Applies a pipeline to the raw robot observation, default is IdentityProcessor
-        obs_processed = robot_observation_processor(obs)
+        with timer.section("observe"):
+            # Get robot observation
+            obs = robot.get_observation()
 
-        if dataset is not None:
-            observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
+        with timer.section("process_obs"):
+            # Applies a pipeline to the raw robot observation, default is IdentityProcessor
+            obs_processed = robot_observation_processor(obs)
 
-        # Get action from teleop
-        if isinstance(teleop, Teleoperator):
-            act = teleop.get_action()
-            if keyboard is not None and hasattr(robot, "_from_keyboard_to_base_action"):
-                base_action = robot._from_keyboard_to_base_action(keyboard.get_action())
-                act = {**act, **base_action}
-            if robot.name == "unitree_g1":
-                teleop.send_feedback(obs)
+            if dataset is not None:
+                observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
 
-            # Applies a pipeline to the raw teleop action, default is IdentityProcessor
-            act_processed_teleop = teleop_action_processor((act, obs))
-            action_values = act_processed_teleop
-            robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
+        with timer.section("teleop"):
+            # Get action from teleop
+            if isinstance(teleop, Teleoperator):
+                act = teleop.get_action()
+                if robot.name == "unitree_g1":
+                    teleop.send_feedback(obs)
 
-        elif isinstance(teleop, list):
-            arm_action = teleop_arm.get_action()
-            arm_action = {f"arm_{k}": v for k, v in arm_action.items()}
-            keyboard_action = teleop_keyboard.get_action()
-            base_action = robot._from_keyboard_to_base_action(keyboard_action)
-            act = {**arm_action, **base_action} if len(base_action) > 0 else arm_action
-            act_processed_teleop = teleop_action_processor((act, obs))
-            action_values = act_processed_teleop
-            robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
-        else:
-            no_action_count += 1
-            if no_action_count == 1 or no_action_count % 10 == 0:
-                logging.warning(
-                    "No teleoperator provided, skipping action generation. "
-                    "This is likely to happen when resetting the environment without a teleop device. "
-                    "The robot won't be at its rest position at the start of the next episode."
-                )
+                # Applies a pipeline to the raw teleop action, default is IdentityProcessor
+                act_processed_teleop = teleop_action_processor((act, obs))
+                action_values = act_processed_teleop
+                robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
+
+            else:
+                robot_action_to_send = None
+                no_action_count += 1
+                if no_action_count == 1 or no_action_count % 10 == 0:
+                    logging.warning(
+                        "No teleoperator provided, skipping action generation. "
+                        "This is likely to happen when resetting the environment without a teleop device. "
+                        "The robot won't be at its rest position at the start of the next episode."
+                    )
+
+        # Nothing to send and nothing to record, but the phase still has to be paced and
+        # still has to end: `continue`ing straight past the tail of the loop body used to
+        # spin at full CPU speed on a `control_time_s` that never advanced.
+        if robot_action_to_send is None:
+            timer.wait()
+            timestamp = time.perf_counter() - start_episode_t
             continue
 
-        # Send action to robot
-        # Action can eventually be clipped using `max_relative_target`,
-        # so action actually sent is saved in the dataset. action = postprocessor.process(action)
-        # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
-        _sent_action = robot.send_action(robot_action_to_send)
-        # XLerobot remaps leader keys (shoulder_pan.pos -> arm_shoulder_pan.pos)
-        # and fills wheel velocities. Save that action so it matches dataset features.
-        if hasattr(robot, "_prefix_arm_action"):
-            action_values = _sent_action
+        with timer.section("send"):
+            # Send action to robot
+            # Action can eventually be clipped using `max_relative_target`,
+            # so action actually sent is saved in the dataset. action = postprocessor.process(action)
+            # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
+            sent_action = robot.send_action(robot_action_to_send)
+            # Opted-in drivers record returned commands after clamping; others keep the teleop action.
+            if robot.record_sent_action:
+                action_values = sent_action
 
         # Write to dataset
         if dataset is not None:
-            action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
-            frame = {**observation_frame, **action_frame, "task": single_task}
-            dataset.add_frame(frame)
+            with timer.section("record"):
+                action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
+                frame = {**observation_frame, **action_frame, "task": single_task}
+                dataset.add_frame(frame)
 
         if display_data:
-            log_visualization_data(
-                display_mode,
-                observation=obs_processed,
-                action=action_values,
-                compress_images=display_compressed_images,
-            )
+            with timer.section("telemetry"):
+                log_visualization_data(
+                    display_mode,
+                    observation=obs_processed,
+                    action=action_values,
+                    compress_images=display_compressed_images,
+                )
 
-        dt_s = time.perf_counter() - start_loop_t
+        # End the recorded episode when the sim robot's episode ends (success, failure or step limit).
+        if dataset is not None and episode_ended(robot):
+            break
 
-        sleep_time_s: float = control_interval - dt_s
-        if sleep_time_s < 0:
-            logging.warning(
-                f"Record loop is running slower ({1 / dt_s:.1f} Hz) than the target FPS ({fps} Hz). Dataset frames might be dropped and robot control might be unstable. Common causes are: 1) Camera FPS not keeping up 2) Policy inference taking too long 3) CPU starvation"
-            )
-
-        precise_sleep(max(sleep_time_s, 0.0))
+        timer.wait()
 
         timestamp = time.perf_counter() - start_episode_t
 
@@ -389,7 +375,12 @@ def record(
     )
 
     robot = make_robot_from_config(cfg.robot)
-    teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
+    check_control_rate(robot, cfg.dataset.fps, "--dataset.fps")
+    teleop = (
+        make_teleoperator_from_config(cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", ""))
+        if cfg.teleop is not None
+        else None
+    )
 
     # Fall back to identity pipelines when the caller doesn't supply processors.
     if (
@@ -401,6 +392,8 @@ def record(
         teleop_action_processor = teleop_action_processor or _t
         robot_action_processor = robot_action_processor or _r
         robot_observation_processor = robot_observation_processor or _o
+
+    teleop_action_processor = make_default_teleop_action_processor(teleop, robot, teleop_action_processor)
 
     dataset_features = combine_feature_dicts(
         aggregate_pipeline_dataset_features(
@@ -419,7 +412,11 @@ def record(
 
     dataset = None
     listener = None
-    keyboard = None
+    # One timer for the whole session, so its statistics describe the recording rather
+    # than one episode's slice of it.  The reset phases below deliberately run on their
+    # own private timers: they write no frames, so folding their ticks in would dilute
+    # every number that answers "did I record at `fps`?".
+    timer = CycleTimer(cfg.dataset.fps)
 
     try:
         if cfg.resume:
@@ -448,15 +445,16 @@ def record(
                     "lerobot-record is for data collection only. Use lerobot-rollout for policy deployment."
                 )
             cfg.dataset.stamp_repo_id()
+            num_cameras = len(robot.cameras)  # type: ignore[attr-defined]
             dataset = LeRobotDataset.create(
                 cfg.dataset.repo_id,
                 cfg.dataset.fps,
                 root=cfg.dataset.root,
-                robot_type=robot.name,
+                robot_type=robot.robot_type,
                 features=dataset_features,
                 use_videos=cfg.dataset.video,
                 image_writer_processes=cfg.dataset.num_image_writer_processes,
-                image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * len(robot.cameras),
+                image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * num_cameras,
                 batch_encoding_size=cfg.dataset.video_encoding_batch_size,
                 rgb_encoder=cfg.dataset.rgb_encoder,
                 depth_encoder=cfg.dataset.depth_encoder,
@@ -469,27 +467,15 @@ def record(
         # tripping a firmware watchdog) during teleop init. Matches lerobot_teleoperate.py.
         if teleop is not None:
             teleop.connect()
-        keyboard = None
-        if hasattr(robot, "_from_keyboard_to_base_action"):
-            from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
-
-            keyboard = KeyboardTeleop(KeyboardTeleopConfig(id=f"{robot.id}_keyboard"))
-            keyboard.connect()
-            keys = getattr(robot, "teleop_keys", None) or {}
-            logging.info(
-                "Keyboard base control: forward=%s backward=%s rotate_left=%s "
-                "rotate_right=%s speed_up=%s speed_down=%s (focus this terminal)",
-                keys.get("forward", "i"),
-                keys.get("backward", "k"),
-                keys.get("rotate_left", "u"),
-                keys.get("rotate_right", "o"),
-                keys.get("speed_up", "n"),
-                keys.get("speed_down", "m"),
-            )
         robot.connect()
 
-        base_letters = set((getattr(robot, "teleop_keys", None) or {}).values()) if keyboard else set()
-        listener, events = init_keyboard_listener(ignore_letters=base_letters & {"n", "r", "q"})
+        reserved_keys = {
+            key
+            for step in teleop_action_processor.steps
+            if isinstance(step, KeyboardToBaseActionProcessorStep)
+            for key in (step.key_bindings or {}).values()
+        }
+        listener, events = init_keyboard_listener(reserved_keys=reserved_keys)
 
         if not cfg.dataset.streaming_encoding:
             logging.info(
@@ -497,13 +483,35 @@ def record(
             )
 
         with VideoEncodingManager(dataset):
-            # Release the arm before __exit__ transcodes. Official streaming encode
-            # finishes inside the control loop, so torque drops as soon as recording
-            # stops. Deferred MKV→MP4 would otherwise hold the last goal for minutes.
-            try:
-                recorded_episodes = 0
-                while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
-                    log_say(f"Recording episode {dataset.num_episodes}", cfg.play_sounds)
+            recorded_episodes = 0
+            while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
+                episode_index = dataset.num_episodes
+                start_episode(robot)
+                log_say(f"Recording episode {episode_index}", cfg.play_sounds)
+                record_loop(
+                    robot=robot,
+                    events=events,
+                    fps=cfg.dataset.fps,
+                    teleop_action_processor=teleop_action_processor,
+                    robot_action_processor=robot_action_processor,
+                    robot_observation_processor=robot_observation_processor,
+                    teleop=teleop,
+                    dataset=dataset,
+                    control_time_s=cfg.dataset.episode_time_s,
+                    single_task=cfg.dataset.single_task,
+                    display_data=cfg.display_data,
+                    display_mode=cfg.display_mode,
+                    display_compressed_images=display_compressed_images,
+                    timer=timer,
+                )
+
+                # Execute a few seconds without recording to give time to manually reset the environment
+                # Skip reset for the last episode to be recorded
+                if not events["stop_recording"] and (
+                    (recorded_episodes < cfg.dataset.num_episodes - 1) or events["rerecord_episode"]
+                ):
+                    log_say("Reset the environment", cfg.play_sounds)
+
                     record_loop(
                         robot=robot,
                         events=events,
@@ -512,68 +520,36 @@ def record(
                         robot_action_processor=robot_action_processor,
                         robot_observation_processor=robot_observation_processor,
                         teleop=teleop,
-                        dataset=dataset,
-                        control_time_s=cfg.dataset.episode_time_s,
+                        control_time_s=cfg.dataset.reset_time_s,
                         single_task=cfg.dataset.single_task,
                         display_data=cfg.display_data,
                         display_mode=cfg.display_mode,
                         display_compressed_images=display_compressed_images,
-                        keyboard=keyboard,
                     )
 
-                    if events["rerecord_episode"]:
-                        log_say("Re-record episode", cfg.play_sounds)
-                        events["rerecord_episode"] = False
-                        events["exit_early"] = False
-                        dataset.clear_episode_buffer()
-                        continue
+                if events["rerecord_episode"]:
+                    log_say("Re-record episode", cfg.play_sounds)
+                    events["rerecord_episode"] = False
+                    events["exit_early"] = False
+                    dataset.clear_episode_buffer()
+                    timer.log_episode_summary("discarded episode")
+                    timer.restart()
+                    continue
 
-                    dataset.save_episode()
-                    if dataset.writer is not None:
-                        dataset.writer.start_episode_transcode()
-                    recorded_episodes += 1
-
-                    # Transcode overlaps the reset. The arm keeps following the leader
-                    # until this episode's MP4s are done, so the next episode does not
-                    # share the CPU with AV1. Concatenation happens once, at the end.
-                    if not events["stop_recording"] and recorded_episodes < cfg.dataset.num_episodes:
-                        log_say("Reset the environment", cfg.play_sounds)
-                        logging.info("本集正在转 MP4，可以复位机械臂，转完再录下一集")
-                        reset_started = time.perf_counter()
-                        min_reset_s = float(cfg.dataset.reset_time_s)
-                        while not events["stop_recording"]:
-                            record_loop(
-                                robot=robot,
-                                events=events,
-                                fps=cfg.dataset.fps,
-                                teleop_action_processor=teleop_action_processor,
-                                robot_action_processor=robot_action_processor,
-                                robot_observation_processor=robot_observation_processor,
-                                teleop=teleop,
-                                control_time_s=1,
-                                single_task=cfg.dataset.single_task,
-                                display_data=cfg.display_data,
-                                display_mode=cfg.display_mode,
-                                keyboard=keyboard,
-                            )
-                            elapsed = time.perf_counter() - reset_started
-                            transcode_done = (
-                                dataset.writer is None or dataset.writer.episode_transcode_done()
-                            )
-                            if transcode_done and elapsed >= min_reset_s:
-                                break
-                        if dataset.writer is not None and not events["stop_recording"]:
-                            dataset.writer.wait_episode_transcode()
-                        events["rerecord_episode"] = False
-                        events["exit_early"] = False
-            finally:
-                if robot.is_connected:
-                    robot.disconnect()
-                if teleop is not None and teleop.is_connected:
-                    teleop.disconnect()
-                if keyboard is not None and keyboard.is_connected:
-                    keyboard.disconnect()
+                dataset.save_episode()
+                recorded_episodes += 1
+                # Close the window on the episode just saved.  The digest is emitted on
+                # the next episode's first tick, so the reset phase, `save_episode` and
+                # the spoken prompts in between are excluded from the cadence instead of
+                # being charged to whichever episode they sit next to.  `restart()` then
+                # exempts that first tick, whose cameras have been idle for seconds.
+                timer.log_episode_summary(f"episode {episode_index}")
+                timer.restart()
     finally:
+        # First, and in `finally`: ^C is how most recording sessions end, and the summary
+        # is most useful before the video encoding and the hub upload scroll it away.
+        timer.log_run_summary()
+
         log_say("Stop recording", cfg.play_sounds, blocking=True)
 
         if dataset:
@@ -581,10 +557,8 @@ def record(
 
         if robot.is_connected:
             robot.disconnect()
-        if teleop and teleop.is_connected:
+        if teleop is not None and teleop.is_connected:
             teleop.disconnect()
-        if keyboard is not None and keyboard.is_connected:
-            keyboard.disconnect()
 
         if listener is not None:
             listener.stop()

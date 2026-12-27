@@ -22,14 +22,12 @@ import contextlib
 import logging
 import shutil
 import tempfile
-import threading
 from pathlib import Path
 
 import datasets
 import numpy as np
 import pandas as pd
 import PIL.Image
-import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
@@ -67,7 +65,6 @@ from .video_utils import (
     concatenate_video_files,
     encode_video_frames,
     get_video_duration_in_s,
-    transcode_mkv_to_mp4,
 )
 
 logger = logging.getLogger(__name__)
@@ -155,14 +152,10 @@ class DatasetWriter:
         self._episodes_since_last_encoding: int = 0
         self._recorded_frames: int = initial_frames
         self._finalized = False
-        self._deferred_videos: list[tuple[str, int, Path]] = []
-        self._ready_mp4s: list[tuple[str, int, Path]] = []
-        self._transcode_thread: threading.Thread | None = None
-        self._transcode_error: BaseException | None = None
 
     def _create_episode_buffer(self, episode_index: int | None = None) -> dict:
         current_ep_idx = self._meta.total_episodes if episode_index is None else episode_index
-        ep_buffer = {}
+        ep_buffer: dict = {}
         ep_buffer["size"] = 0
         ep_buffer["task"] = []
         for key in self._meta.features:
@@ -316,10 +309,10 @@ class DatasetWriter:
         self._wait_image_writer()
 
         has_video_keys = len(self._meta.video_keys) > 0
-        use_streaming = self._streaming_encoder is not None and has_video_keys
+        streaming_encoder = self._streaming_encoder if has_video_keys else None
         use_batched_encoding = self._batch_encoding_size > 1
 
-        if use_streaming:
+        if streaming_encoder is not None:
             non_video_buffer = {
                 k: v
                 for k, v in episode_buffer.items()
@@ -332,15 +325,11 @@ class DatasetWriter:
 
         ep_metadata = self._save_episode_data(episode_buffer)
 
-        if use_streaming:
-            streaming_results = self._streaming_encoder.finish_episode()
+        if streaming_encoder is not None:
+            streaming_results = streaming_encoder.finish_episode()
             for video_key in self._meta.video_keys:
                 normalization_factor = 255.0 if video_key not in self._meta.depth_keys else 1.0
                 temp_path, video_stats = streaming_results[video_key]
-                if Path(temp_path).suffix == ".mkv":
-                    ep_idx = int(np.asarray(episode_index).reshape(-1)[0])
-                    self._deferred_videos.append((video_key, ep_idx, Path(temp_path)))
-                    continue
                 if video_stats is not None:
                     ep_stats[video_key] = {
                         k: v
@@ -500,7 +489,9 @@ class DatasetWriter:
             self._pq_writer = pq.ParquetWriter(
                 path, schema=table.schema, compression="snappy", use_dictionary=True
             )
-        self._pq_writer.write_table(table)
+        # row_group_size >= episode length keeps one row group per episode (episode<->row-group
+        # alignment) even for episodes exceeding PyArrow's default 1Mi-row split threshold.
+        self._pq_writer.write_table(table, row_group_size=table.num_rows or None)
 
         metadata = {
             "data/chunk_index": chunk_idx,
@@ -525,6 +516,12 @@ class DatasetWriter:
         else:
             ep_path = temp_path
 
+        video_path_template = self._meta.video_path
+        if video_path_template is None:
+            raise ValueError(
+                f"Dataset '{self._meta.repo_id}' has no video_path template: it stores no videos."
+            )
+
         ep_size_in_mb = get_file_size_in_mb(ep_path)
         ep_duration_in_s = get_video_duration_in_s(ep_path)
 
@@ -541,7 +538,7 @@ class DatasetWriter:
                     old_chunk_idx, old_file_idx, self._meta.chunks_size
                 )
             latest_duration_in_s = 0.0
-            new_path = self._root / self._meta.video_path.format(
+            new_path = self._root / video_path_template.format(
                 video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
             )
             new_path.parent.mkdir(parents=True, exist_ok=True)
@@ -551,7 +548,7 @@ class DatasetWriter:
             chunk_idx = latest_ep[f"videos/{video_key}/chunk_index"][0]
             file_idx = latest_ep[f"videos/{video_key}/file_index"][0]
 
-            latest_path = self._root / self._meta.video_path.format(
+            latest_path = self._root / video_path_template.format(
                 video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
             )
             latest_size_in_mb = get_file_size_in_mb(latest_path)
@@ -559,7 +556,7 @@ class DatasetWriter:
 
             if latest_size_in_mb + ep_size_in_mb >= self._meta.video_files_size_in_mb:
                 chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, self._meta.chunks_size)
-                new_path = self._root / self._meta.video_path.format(
+                new_path = self._root / video_path_template.format(
                     video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
                 )
                 new_path.parent.mkdir(parents=True, exist_ok=True)
@@ -655,163 +652,12 @@ class DatasetWriter:
             self._pq_writer.close()
             self._pq_writer = None
 
-    def start_episode_transcode(self) -> None:
-        """Transcode this episode's MKV files in the background. Do not concatenate yet."""
-        self.wait_episode_transcode()
-        jobs = self._deferred_videos
-        self._deferred_videos = []
-        if not jobs:
-            return
-        logger.info("本集 %s 路视频开始转 MP4，这段时间可以复位机械臂", len(jobs))
-        self._transcode_error = None
-        self._transcode_thread = threading.Thread(
-            target=self._transcode_jobs,
-            args=(jobs,),
-            name="episode-mp4",
-            daemon=True,
-        )
-        self._transcode_thread.start()
-
-    def episode_transcode_done(self) -> bool:
-        thread = self._transcode_thread
-        return thread is None or not thread.is_alive()
-
-    def wait_episode_transcode(self) -> None:
-        thread = self._transcode_thread
-        if thread is not None:
-            thread.join()
-            self._transcode_thread = None
-        if self._transcode_error is not None:
-            error = self._transcode_error
-            self._transcode_error = None
-            raise error
-
-    def _transcode_jobs(self, jobs: list[tuple[str, int, Path]]) -> None:
-        import av
-
-        previous_level = av.logging.get_level()
-        av.logging.set_level(av.logging.ERROR)
-        try:
-            ready: list[tuple[str, int, Path]] = []
-            workers = min(2, len(jobs))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                futures = [executor.submit(self._transcode_one, *job) for job in jobs]
-                for future in futures:
-                    ready.append(future.result())
-            ready.sort(key=lambda item: (item[1], item[0]))
-            self._ready_mp4s.extend(ready)
-        except BaseException as exc:
-            self._transcode_error = exc
-        finally:
-            av.logging.set_level(av.logging.WARNING if previous_level is None else previous_level)
-
-    def _transcode_one(self, video_key: str, episode_index: int, mkv_path: Path) -> tuple[str, int, Path]:
-        mp4_path = mkv_path.with_suffix(".mp4")
-        encoder = self._depth_encoder if video_key in self._meta.depth_keys else self._rgb_encoder
-        logger.info("转码 %s episode %s", video_key, episode_index)
-        transcode_mkv_to_mp4(
-            mkv_path,
-            mp4_path,
-            self._meta.fps,
-            encoder,
-            self._encoder_threads,
-            manage_log_level=False,
-        )
-        mkv_path.unlink(missing_ok=True)
-        logger.info("转码完成 %s episode %s", video_key, episode_index)
-        return video_key, episode_index, mp4_path
-
-    def _finish_deferred_videos(self) -> None:
-        """Wait for per-episode MP4s, then concatenate them into the dataset files."""
-        if self._deferred_videos:
-            jobs = self._deferred_videos
-            self._deferred_videos = []
-            self._transcode_jobs(jobs)
-        self.wait_episode_transcode()
-        jobs = self._ready_mp4s
-        self._ready_mp4s = []
-        if not jobs:
-            return
-        logger.info("全部转码结束，开始拼接 %s 段视频", len(jobs))
-        patched: set[int] = set()
-        pending_disk: list[tuple[int, dict]] = []
-        for video_key, episode_index, mp4_path in jobs:
-            metadata = self._save_episode_video(video_key, episode_index, temp_path=mp4_path)
-            self._note_video_for_next_episode(metadata)
-            if self._patch_episode_video_metadata(episode_index, metadata):
-                patched.add(episode_index)
-            else:
-                pending_disk.append((episode_index, metadata))
-        if pending_disk:
-            self._meta._close_writer()
-            for episode_index, metadata in pending_disk:
-                if episode_index in patched:
-                    continue
-                self._rewrite_episode_video_metadata(episode_index, metadata)
-
-    def _transcode_deferred_videos(self) -> None:
-        self._finish_deferred_videos()
-
-    def _note_video_for_next_episode(self, metadata: dict) -> None:
-        """Keep the latest episode's video span so the next episode appends.
-
-        Deferred transcode runs after every episode is already saved, so
-        ``latest_episode`` is the last episode and does not yet have video
-        keys. Without this, each episode is treated as a new file and
-        overwrites ``file-000.mp4``.
-        """
-        latest = self._meta.latest_episode
-        if not isinstance(latest, dict):
-            return
-        for key, value in metadata.items():
-            if key == "episode_index" or not str(key).startswith("videos/"):
-                continue
-            latest[key] = value if isinstance(value, list) else [value]
-
-    def _patch_episode_video_metadata(self, episode_index: int, metadata: dict) -> bool:
-        updates = {k: v for k, v in metadata.items() if k != "episode_index"}
-        buf = getattr(self._meta, "_metadata_buffer", [])
-        for ep in buf:
-            idx = ep.get("episode_index")
-            idx = idx[0] if isinstance(idx, list) else idx
-            if int(idx) != int(episode_index):
-                continue
-            for key, value in updates.items():
-                ep[key] = [value]
-            latest = self._meta.latest_episode
-            if latest is not None:
-                latest_idx = latest.get("episode_index")
-                latest_idx = latest_idx[0] if isinstance(latest_idx, list) else latest_idx
-                if int(latest_idx) == int(episode_index):
-                    self._meta.latest_episode = ep
-            return True
-        return False
-
-    def _rewrite_episode_video_metadata(self, episode_index: int, metadata: dict) -> None:
-        updates = {k: v for k, v in metadata.items() if k != "episode_index"}
-        for path in sorted(self._meta.root.glob("meta/episodes/**/*.parquet")):
-            table = pq.read_table(path)
-            if "episode_index" not in table.column_names:
-                continue
-            indices = table.column("episode_index").to_pylist()
-            if episode_index not in indices:
-                continue
-            df = table.to_pandas()
-            mask = df["episode_index"] == episode_index
-            for key, value in updates.items():
-                df.loc[mask, key] = value
-            pq.write_table(pa.Table.from_pandas(df, preserve_index=False), path, compression="snappy")
-            return
-        logger.warning("找不到 episode %s 的元数据，视频时间戳没有写回去", episode_index)
-
     def flush_pending_videos(self) -> None:
         """Flush any pending video encoding (streaming or batch).
 
         For streaming encoding: closes the encoder.
         For batch encoding: encodes any remaining episodes that haven't been batch-encoded yet.
         """
-        if self._deferred_videos or self._ready_mp4s or self._transcode_thread is not None:
-            self._finish_deferred_videos()
         if self._streaming_encoder is not None:
             self._streaming_encoder.close()
         elif self._episodes_since_last_encoding > 0:

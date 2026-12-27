@@ -69,47 +69,6 @@ DEPTH_METER_UNIT: str = "m"
 DEPTH_MILLIMETER_UNIT: str = "mm"
 DEFAULT_DEPTH_UNIT: str = DEPTH_MILLIMETER_UNIT
 
-_ORIENT_ALIASES: dict[str, str] = {
-    "rot90": "rot90",
-    "90": "rot90",
-    "cw": "rot90",
-    "rot180": "rot180",
-    "180": "rot180",
-    "rot270": "rot270",
-    "270": "rot270",
-    "ccw": "rot270",
-    "hflip": "hflip",
-    "vflip": "vflip",
-}
-
-
-def parse_video_orient(spec: str | None) -> list[str]:
-    """Parse a transcode orient string into canonical ops, applied left to right."""
-    if spec is None:
-        return []
-    text = str(spec).strip().lower()
-    if text in ("", "none", "identity", "0"):
-        return []
-    ops: list[str] = []
-    for part in text.replace("+", ",").replace(" ", ",").split(","):
-        token = part.strip()
-        if not token:
-            continue
-        canonical = _ORIENT_ALIASES.get(token)
-        if canonical is None:
-            known = "rot90, rot180, rot270, hflip, vflip"
-            raise ValueError(f"Unknown orient '{token}'. Use {known}, separated by commas.")
-        ops.append(canonical)
-    return ops
-
-
-def orient_swaps_wh(ops: list[str]) -> bool:
-    swap = False
-    for op in ops:
-        if op in ("rot90", "rot270"):
-            swap = not swap
-    return swap
-
 
 def infer_depth_unit(dtype: np.dtype | type) -> str:
     """Infer the physical unit of raw depth frames from their dtype.
@@ -138,10 +97,6 @@ class VideoEncoderConfig:
     video_backend: str = "pyav"  # Encoding backend. Only "pyav" is currently supported.
     # Extra codec options merged last, e.g. {"tune": "film"}.
     extra_options: dict[str, Any] = field(default_factory=dict)
-    # Applied only when transcoding to MP4. Comma-separated, left to right.
-    # rot90 / rot180 / rot270 are clockwise. hflip / vflip mirror.
-    # Example: "rot180,hflip". Empty leaves frames unchanged.
-    orient: str = ""
 
     # Source-data channel count this encoder is expected to handle. ``None``
     # disables the pix_fmt channel-count check; concrete subclasses set it
@@ -153,7 +108,6 @@ class VideoEncoderConfig:
         # Empty-constructor ergonomics: ``VideoEncoderConfig()`` must "just work".
         if self.preset is None and self.vcodec == "libsvtav1":
             self.preset = LIBSVTAV1_DEFAULT_PRESET
-        parse_video_orient(self.orient)
         self.validate()
 
     @classmethod
@@ -366,6 +320,23 @@ def depth_encoder_defaults() -> DepthEncoderConfig:
     return DepthEncoderConfig()
 
 
+def is_depth_map(feature: dict | None) -> bool:
+    """Return whether a feature is flagged as a depth map.
+
+    Depth maps are flagged canonically via ``feature['info']['is_depth_map']`` or through the
+    legacy ``video.is_depth_map`` key, which may live in ``feature['info']`` or in a separate
+    ``feature['video_info']`` dict.
+    """
+    feature = feature or {}
+    info = feature.get("info") or {}
+    video_info = feature.get("video_info")
+    return bool(
+        info.get("is_depth_map")
+        or info.get("video.is_depth_map")
+        or (isinstance(video_info, dict) and video_info.get("video.is_depth_map"))
+    )
+
+
 def encoder_config_from_video_info(video_info: dict | None) -> VideoEncoderConfig:
     """Build the appropriate encoder config from a feature's ``info`` block.
 
@@ -382,6 +353,7 @@ def encoder_config_from_video_info(video_info: dict | None) -> VideoEncoderConfi
         :class:`RGBEncoderConfig`.
     """
     video_info = video_info or {}
-    is_depth = bool(video_info.get("is_depth_map") or video_info.get("video.is_depth_map"))
-    cls: type[VideoEncoderConfig] = DepthEncoderConfig if is_depth else RGBEncoderConfig
+    cls: type[VideoEncoderConfig] = (
+        DepthEncoderConfig if is_depth_map({"info": video_info}) else RGBEncoderConfig
+    )
     return cls.from_video_info(video_info)

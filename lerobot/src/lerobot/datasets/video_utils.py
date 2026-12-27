@@ -15,7 +15,7 @@
 # limitations under the License.
 import contextlib
 import glob
-import importlib
+import importlib.util
 import logging
 import os
 import queue
@@ -24,11 +24,12 @@ import tempfile
 import threading
 import warnings
 from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from threading import Lock
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
 
 import av
 import fsspec
@@ -39,19 +40,82 @@ from datasets.features.features import register_feature
 from PIL import Image
 
 from lerobot.configs import (
+    DEPTH_METER_UNIT,
     DepthEncoderConfig,
     RGBEncoderConfig,
     VideoEncoderConfig,
     depth_encoder_defaults,
     rgb_encoder_defaults,
 )
-from lerobot.configs.video import orient_swaps_wh, parse_video_orient
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
-from .depth_utils import quantize_depth
+from .depth_utils import MM_PER_METRE, dequantize_depth, quantize_depth
 from .pyav_utils import get_pix_fmt_channels
 
+if TYPE_CHECKING:
+    from .dataset_metadata import LeRobotDatasetMetadata
+
 logger = logging.getLogger(__name__)
+
+
+def depth_encoder_configs(meta: "LeRobotDatasetMetadata") -> dict[str, DepthEncoderConfig]:
+    """Quantization settings of every depth video stream, used to dequantize decoded frames."""
+    return {
+        key: DepthEncoderConfig.from_video_info(meta.features[key].get("info")) for key in meta.depth_keys
+    }
+
+
+def image_depth_units(meta: "LeRobotDatasetMetadata") -> dict[str, str | None]:
+    """Stored physical unit of each depth feature saved as raw images rather than video."""
+    return {
+        key: (meta.features[key].get("info") or {}).get("depth_unit")
+        for key in meta.depth_keys
+        if key in meta.image_keys
+    }
+
+
+def dequantize_depth_frames(
+    frames: torch.Tensor, encoder: DepthEncoderConfig, output_unit: str
+) -> torch.Tensor:
+    """Turn decoded depth-video codes back into physical depth in ``output_unit``."""
+    return dequantize_depth(
+        frames,
+        depth_min=encoder.depth_min,
+        depth_max=encoder.depth_max,
+        shift=encoder.shift,
+        use_log=encoder.use_log,
+        output_unit=output_unit,
+    )
+
+
+def convert_image_depth_units(
+    item: dict[str, Any], stored_units: Mapping[str, str | None], output_unit: str
+) -> None:
+    """Rescale raw-image depth features in place from their stored unit to ``output_unit``."""
+    for key, stored_unit in stored_units.items():
+        if key in item and stored_unit is not None and stored_unit != output_unit:
+            item[key] = (
+                item[key] * MM_PER_METRE if stored_unit == DEPTH_METER_UNIT else item[key] / MM_PER_METRE
+            )
+
+
+def normalize_rgb_frames(frames: torch.Tensor, return_uint8: bool) -> torch.Tensor:
+    """Keep uint8 RGB frames, or convert them to float32 in ``[0, 1]``."""
+    return frames if return_uint8 else frames.to(torch.float32) / 255.0
+
+
+def apply_rgb_transforms(
+    item: dict[str, Any],
+    transforms: Callable[[torch.Tensor], torch.Tensor] | None,
+    camera_keys: list[str],
+    depth_keys: list[str],
+) -> None:
+    """Apply image augmentations in place to RGB cameras, never to physical depth maps."""
+    if transforms is None:
+        return
+    for key in camera_keys:
+        if key not in depth_keys:
+            item[key] = transforms(item[key])
 
 
 def decode_video_frames(
@@ -106,7 +170,7 @@ def decode_video_frames(
 
 
 def decode_video_frames_pyav(
-    video_path: Path | str,
+    video_path: Path | str | BinaryIO,
     timestamps: list[float],
     tolerance_s: float,
     log_loaded_timestamps: bool = False,
@@ -125,7 +189,8 @@ def decode_video_frames_pyav(
     video can be adjusted at encoding time to trade off decoding speed against file size.
 
     Args:
-        video_path: Path to the video file.
+        video_path: Path to the video file, or a seekable binary file-like object
+            (supporting ``read``/``seek``) — e.g. a buffered remote source.
         timestamps: List of timestamps (in seconds) to extract frames for.
         tolerance_s: Allowed deviation in seconds between a queried timestamp and the closest
             decoded frame.
@@ -138,7 +203,9 @@ def decode_video_frames_pyav(
         torch.Tensor of shape (len(timestamps), C, H, W).
     """
     # TODO(rcadene): also load audio stream at the same time
-    video_path = str(video_path)
+    if isinstance(video_path, (str, Path)):
+        video_path = str(video_path)
+    # else: a file-like object (e.g. a buffered remote source) passes to av.open as-is.
 
     # set the first and last requested timestamps
     # Note: previous timestamps are usually loaded, since we need to access the previous key frame
@@ -184,17 +251,18 @@ def decode_video_frames_pyav(
             f"No frames could be decoded from {video_path} in the timestamp range [{first_ts}, {last_ts}]."
         )
 
-    query_ts = torch.tensor(timestamps)
-    loaded_ts_t = torch.tensor(loaded_ts)
+    # float64: hour-scale timestamps quantize past tolerance_s in float32.
+    query_ts = torch.tensor(timestamps, dtype=torch.float64)
+    loaded_ts_t = torch.tensor(loaded_ts, dtype=torch.float64)
 
     # compute distances between each query timestamp and timestamps of all loaded frames
     dist = torch.cdist(query_ts[:, None], loaded_ts_t[:, None], p=1)
     min_, argmin_ = dist.min(1)
 
-    is_within_tol = min_ < tolerance_s
+    is_within_tol = min_ <= tolerance_s
     if not is_within_tol.all():
         raise FrameTimestampError(
-            f"One or several query timestamps unexpectedly violate the tolerance ({min_[~is_within_tol]} > {tolerance_s=})."
+            f"One or several query timestamps unexpectedly violate the tolerance ({min_[~is_within_tol]} >= {tolerance_s=})."
             " It means that the closest frame that can be loaded from the video is too far away in time."
             " This might be due to synchronization issues with timestamps during data collection."
             " To be safe, we advise to ignore this item during training."
@@ -217,12 +285,8 @@ def decode_video_frames_pyav(
             f"number of queried timestamps ({len(timestamps)})"
         )
 
-    if return_uint8 or is_depth:
-        return closest_frames
-
-    # convert to the pytorch format which is float32 in [0,1] range (and channel first)
-    closest_frames = closest_frames.type(torch.float32) / 255
-    return closest_frames
+    # Depth codes stay integer for dequantization; RGB becomes float32 in [0, 1] unless uint8 is asked.
+    return normalize_rgb_frames(closest_frames, return_uint8 or is_depth)
 
 
 DEFAULT_DECODER_CACHE_SIZE = 100
@@ -277,9 +341,10 @@ class VideoDecoderCache:
     def __init__(self, max_size: int | None | object = _SENTINEL):
         if max_size is VideoDecoderCache._SENTINEL:
             max_size = _default_max_cache_size()
+        max_size = cast(int | None, max_size)
         if max_size is not None and max_size <= 0:
             raise ValueError(f"max_size must be positive or None; got {max_size}")
-        self.max_size: int | None = max_size  # type: ignore[assignment]
+        self.max_size: int | None = max_size
         self._cache: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
         self._lock = Lock()
 
@@ -378,34 +443,29 @@ def decode_video_frames_torchcodec(
     # Use cached decoder instead of creating new one each time
     decoder = decoder_cache.get_decoder(str(video_path))
 
-    loaded_ts = []
-    loaded_frames = []
-
     # get metadata for frame information
     metadata = decoder.metadata
     average_fps = metadata.average_fps
     # convert timestamps to frame indices
     frame_indices = [round(ts * average_fps) for ts in timestamps]
-    # retrieve frames based on indices
+    # retrieve frames based on indices: get_frames_at returns exactly one frame per
+    # requested index, in order, so frame i already corresponds to timestamps[i] --
+    # no nearest-match/re-stack needed (that redundant copy dominates decode overhead).
     frames_batch = decoder.get_frames_at(indices=frame_indices)
+    closest_frames = frames_batch.data
 
-    for frame, pts in zip(frames_batch.data, frames_batch.pts_seconds, strict=True):
-        loaded_frames.append(frame)
-        loaded_ts.append(pts.item())
-        if log_loaded_timestamps:
-            logger.info(f"Frame loaded at timestamp={pts:.4f}")
+    # float64: hour-scale timestamps quantize past tolerance_s in float32.
+    query_ts = torch.tensor(timestamps, dtype=torch.float64)
+    loaded_ts = frames_batch.pts_seconds.to(torch.float64)
 
-    query_ts = torch.tensor(timestamps)
-    loaded_ts = torch.tensor(loaded_ts)
+    if log_loaded_timestamps:
+        logger.info(f"{loaded_ts=}")
 
-    # compute distances between each query timestamp and loaded timestamps
-    dist = torch.cdist(query_ts[:, None], loaded_ts[:, None], p=1)
-    min_, argmin_ = dist.min(1)
-
-    is_within_tol = min_ < tolerance_s
+    dist = (query_ts - loaded_ts).abs()
+    is_within_tol = dist <= tolerance_s
     if not is_within_tol.all():
         raise FrameTimestampError(
-            f"One or several query timestamps unexpectedly violate the tolerance ({min_[~is_within_tol]} > {tolerance_s=})."
+            f"One or several query timestamps unexpectedly violate the tolerance ({dist[~is_within_tol]} >= {tolerance_s=})."
             " It means that the closest frame that can be loaded from the video is too far away in time."
             " This might be due to synchronization issues with timestamps during data collection."
             " To be safe, we advise to ignore this item during training."
@@ -414,24 +474,7 @@ def decode_video_frames_torchcodec(
             f"\nvideo: {video_path}"
         )
 
-    # get closest frames to the query timestamps
-    closest_frames = torch.stack([loaded_frames[idx] for idx in argmin_])
-    closest_ts = loaded_ts[argmin_]
-
-    if log_loaded_timestamps:
-        logger.info(f"{closest_ts=}")
-
-    if not len(timestamps) == len(closest_frames):
-        raise FrameTimestampError(
-            f"Retrieved timestamps differ from queried {set(closest_frames) - set(timestamps)}"
-        )
-
-    if return_uint8:
-        return closest_frames
-
-    # convert to float32 in [0,1] range
-    closest_frames = (closest_frames / 255.0).type(torch.float32)
-    return closest_frames
+    return normalize_rgb_frames(closest_frames, return_uint8)
 
 
 def encode_video_frames(
@@ -481,8 +524,8 @@ def encode_video_frames(
     video_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Get input frames
-    is_depth = isinstance(video_encoder, DepthEncoderConfig)
-    suffix = ".png" if not is_depth else ".tiff"
+    depth_encoder = video_encoder if isinstance(video_encoder, DepthEncoderConfig) else None
+    suffix = ".tiff" if depth_encoder is not None else ".png"
     template = "frame-" + ("[0-9]" * 6) + suffix
     input_list = sorted(
         glob.glob(str(imgs_dir / template)), key=lambda x: int(x.split("-")[-1].split(".")[0])
@@ -500,8 +543,9 @@ def encode_video_frames(
         # "While less efficient, it is generally preferable to modify logging with Python's logging"
         logging.getLogger("libav").setLevel(log_level)
 
-    # Create and open output file (overwrite by default)
-    with av.open(str(video_path), "w") as output:
+    # Create and open output file (overwrite by default).
+    # faststart moves the moov atom to the front so decoders can seek without reading the whole file.
+    with av.open(str(video_path), "w", options={"movflags": "faststart"}) as output:
         output_stream = output.add_stream(vcodec, fps, options=video_options)
         output_stream.pix_fmt = pix_fmt
         output_stream.width = width
@@ -510,14 +554,14 @@ def encode_video_frames(
         # Loop through input frames and encode them
         for input_data in input_list:
             with Image.open(input_data) as input_image:
-                if is_depth:
+                if depth_encoder is not None:
                     input_frame = quantize_depth(
                         np.array(input_image),
-                        depth_min=video_encoder.depth_min,
-                        depth_max=video_encoder.depth_max,
-                        shift=video_encoder.shift,
-                        use_log=video_encoder.use_log,
-                        pix_fmt=video_encoder.pix_fmt,
+                        depth_min=depth_encoder.depth_min,
+                        depth_max=depth_encoder.depth_max,
+                        shift=depth_encoder.shift,
+                        use_log=depth_encoder.use_log,
+                        pix_fmt=depth_encoder.pix_fmt,
                         video_backend="pyav",
                     )
                 else:
@@ -647,7 +691,7 @@ def reencode_video(
 
 
 def concatenate_video_files(
-    input_video_paths: list[Path | str],
+    input_video_paths: Sequence[Path | str],
     output_video_path: Path,
     overwrite: bool = True,
     compatibility_check: bool = False,
@@ -699,10 +743,14 @@ def concatenate_video_files(
                 )
 
     # Create a temporary .ffconcat file to list the input video paths
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".ffconcat", delete=False) as tmp_concatenate_file:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".ffconcat", delete=False
+    ) as tmp_concatenate_file:
         tmp_concatenate_file.write("ffconcat version 1.0\n")
         for input_path in input_video_paths:
-            tmp_concatenate_file.write(f"file '{str(input_path.resolve())}'\n")
+            # FFmpeg single-quoted tokens require quotes to be escaped outside the token.
+            path = Path(input_path).resolve().as_posix().replace("'", "'\\''")
+            tmp_concatenate_file.write(f"file '{path}'\n")
         tmp_concatenate_file.flush()
         tmp_concatenate_path = tmp_concatenate_file.name
 
@@ -749,122 +797,13 @@ def concatenate_video_files(
     Path(tmp_concatenate_path).unlink()
 
 
-def _jpeg_size(data: bytes) -> tuple[int, int]:
-    """Read width and height from a JPEG SOF marker. Does not decode the image."""
-    i = 2
-    n = len(data)
-    while i + 8 < n:
-        if data[i] != 0xFF:
-            i += 1
-            continue
-        while i < n and data[i] == 0xFF:
-            i += 1
-        if i >= n:
-            break
-        marker = data[i]
-        i += 1
-        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
-            continue
-        if i + 2 > n:
-            break
-        seglen = int.from_bytes(data[i : i + 2], "big")
-        if marker in (0xC0, 0xC1, 0xC2) and i + 7 <= n:
-            height = int.from_bytes(data[i + 3 : i + 5], "big")
-            width = int.from_bytes(data[i + 5 : i + 7], "big")
-            return width, height
-        i += seglen
-    raise ValueError(f"JPEG of {n} bytes has no SOF marker")
-
-
-def _mux_encoded(container, packets) -> None:
-    if not packets:
-        return
-    if isinstance(packets, (list, tuple)):
-        for packet in packets:
-            container.mux(packet)
-    else:
-        container.mux(packets)
-
-
-def _apply_orient(frame, ops: list[str]):
-    """Rotate or flip one decoded frame. Ops are canonical names from parse_video_orient."""
-    if not ops:
-        return frame
-    image = frame.to_ndarray(format="rgb24")
-    for op in ops:
-        if op == "rot90":
-            image = np.rot90(image, k=-1)
-        elif op == "rot180":
-            image = np.rot90(image, k=2)
-        elif op == "rot270":
-            image = np.rot90(image, k=1)
-        elif op == "hflip":
-            image = np.fliplr(image)
-        elif op == "vflip":
-            image = np.flipud(image)
-    return av.VideoFrame.from_ndarray(np.ascontiguousarray(image), format="rgb24")
-
-
-def transcode_mkv_to_mp4(
-    src: Path,
-    dst: Path,
-    fps: int,
-    video_encoder: VideoEncoderConfig,
-    encoder_threads: int | None = None,
-    *,
-    manage_log_level: bool = True,
-) -> None:
-    """Decode an MJPEG Matroska file and write an MP4 with the dataset encoder."""
-    # JPEG is full-range YUV. swscale warns once per frame unless this is ERROR.
-    previous_level = av.logging.get_level() if manage_log_level else None
-    if manage_log_level:
-        av.logging.set_level(av.logging.ERROR)
-    inp = av.open(str(src))
-    try:
-        in_stream = inp.streams.video[0]
-        ops = parse_video_orient(getattr(video_encoder, "orient", ""))
-        width = in_stream.codec_context.width
-        height = in_stream.codec_context.height
-        if orient_swaps_wh(ops):
-            width, height = height, width
-        if ops:
-            logger.info("MP4 orient %s (%sx%s)", ",".join(ops), width, height)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        out = av.open(str(dst), "w")
-        try:
-            out_stream = out.add_stream(
-                video_encoder.vcodec,
-                fps,
-                options=video_encoder.get_codec_options(encoder_threads, as_strings=True),
-            )
-            out_stream.pix_fmt = video_encoder.pix_fmt
-            out_stream.width = width
-            out_stream.height = height
-            out_stream.time_base = Fraction(1, fps)
-            count = 0
-            for frame in inp.decode(in_stream):
-                if ops:
-                    frame = _apply_orient(frame, ops)
-                video_frame = frame.reformat(format=video_encoder.pix_fmt)
-                video_frame.pts = count
-                video_frame.time_base = Fraction(1, fps)
-                _mux_encoded(out, out_stream.encode(video_frame))
-                count += 1
-            _mux_encoded(out, out_stream.encode())
-        finally:
-            out.close()
-    finally:
-        inp.close()
-        if manage_log_level:
-            av.logging.set_level(av.logging.WARNING if previous_level is None else previous_level)
-            av.logging.restore_default_callback()
-
-
 class _CameraEncoderThread(threading.Thread):
-    """A thread that writes camera frames streamed via a queue.
+    """A thread that encodes video frames streamed via a queue into an MP4 file.
 
-    JPEG bytes are muxed into MKV as-is (no decode). Numpy frames are encoded to MP4.
-    One instance is created per camera per episode.
+    One instance is created per camera per episode. Frames are received as numpy arrays
+    from the main thread, encoded in real-time using PyAV (which releases the GIL during
+    encoding), and written to disk. Stats are computed incrementally using
+    RunningQuantileStats and returned via result_queue.
     """
 
     def __init__(
@@ -881,72 +820,13 @@ class _CameraEncoderThread(threading.Thread):
         self.video_path = video_path
         self.fps = fps
         self.video_encoder = video_encoder
-        self.is_depth = isinstance(video_encoder, DepthEncoderConfig)
+        self._depth_encoder: DepthEncoderConfig | None = (
+            video_encoder if isinstance(video_encoder, DepthEncoderConfig) else None
+        )
         self.frame_queue = frame_queue
         self.result_queue = result_queue
         self.stop_event = stop_event
         self.encoder_threads = encoder_threads
-        self._jpeg_only = False
-        self._jpeg_pts = 0
-        self._raw = None
-        self._raw_path: Path | None = None
-        self._jpeg_wh: tuple[int, int] | None = None
-
-    def _mux_jpeg(self, data: bytes) -> None:
-        """Append one JPEG. Matroska is built after the episode so PyAV stays off the 30 Hz loop."""
-        if self._raw is None:
-            width, height = _jpeg_size(data)
-            self._jpeg_wh = (width, height)
-            raw_path = Path(self.video_path).with_suffix(".jseq")
-            raw_path.parent.mkdir(parents=True, exist_ok=True)
-            self._raw_path = raw_path
-            self._raw = open(raw_path, "wb", buffering=8 * 1024 * 1024)
-            self.video_path = Path(self.video_path).with_suffix(".mkv")
-            self._jpeg_only = True
-            logger.info("Buffering JPEG for %s (%sx%s)", self.video_path.name, width, height)
-        self._raw.write(len(data).to_bytes(4, "little"))
-        self._raw.write(data)
-        self._jpeg_pts += 1
-
-    def _seal_jpeg_mkv(self) -> None:
-        raw = self._raw
-        self._raw = None
-        if raw is None or self._raw_path is None or self._jpeg_wh is None:
-            return
-        raw.flush()
-        raw.close()
-        width, height = self._jpeg_wh
-        previous_level = av.logging.get_level()
-        av.logging.set_level(av.logging.ERROR)
-        container = av.open(str(self.video_path), "w", format="matroska")
-        try:
-            stream = container.add_stream("mjpeg", rate=self.fps)
-            stream.width = width
-            stream.height = height
-            stream.pix_fmt = "yuvj420p"
-            stream.time_base = Fraction(1, self.fps)
-            pts = 0
-            with open(self._raw_path, "rb") as src:
-                while True:
-                    header = src.read(4)
-                    if len(header) < 4:
-                        break
-                    size = int.from_bytes(header, "little")
-                    data = src.read(size)
-                    if len(data) < size:
-                        break
-                    packet = av.Packet(data)
-                    packet.pts = pts
-                    packet.dts = pts
-                    packet.time_base = Fraction(1, self.fps)
-                    packet.stream = stream
-                    container.mux(packet)
-                    pts += 1
-            logger.info("Sealed %s frames into %s", pts, self.video_path.name)
-        finally:
-            container.close()
-            av.logging.set_level(av.logging.WARNING if previous_level is None else previous_level)
-            self._raw_path.unlink(missing_ok=True)
 
     def run(self) -> None:
         from .compute_stats import RunningQuantileStats, auto_downsample_height_width
@@ -971,31 +851,19 @@ class _CameraEncoderThread(threading.Thread):
                     # Sentinel: flush and close
                     break
 
-                jpeg_bytes = frame_data if isinstance(frame_data, (bytes, bytearray)) else None
-                decoded = None
-                if jpeg_bytes is not None:
-                    if self.is_depth:
-                        raise RuntimeError("JPEG passthrough is not supported for depth cameras")
-                    try:
-                        self._mux_jpeg(bytes(jpeg_bytes))
-                    except ValueError as exc:
-                        logger.warning("skip bad JPEG (%s bytes): %s", len(jpeg_bytes), exc)
-                        continue
-                    frame_count += 1
-                    continue
-                elif isinstance(frame_data, np.ndarray):
-                    # Ensure HWC (RGB or depth) uint8 (RGB only) numpy array
+                # Ensure HWC (RGB or depth) uint8 (RGB only) numpy array
+                if isinstance(frame_data, np.ndarray):
                     if frame_data.ndim == 3 and frame_data.shape[0] in (1, 3):
                         # CHW -> HWC
                         frame_data = frame_data.transpose(1, 2, 0)
-                    if not self.is_depth and frame_data.dtype != np.uint8:
+                    if self._depth_encoder is None and frame_data.dtype != np.uint8:
                         frame_data = (frame_data * 255).astype(np.uint8)
 
                 # Open container on first frame (to get width/height)
-                if container is None:
+                if container is None or output_stream is None:
                     height, width = frame_data.shape[:2]
                     Path(self.video_path).parent.mkdir(parents=True, exist_ok=True)
-                    container = av.open(str(self.video_path), "w")
+                    container = av.open(str(self.video_path), "w", options={"movflags": "faststart"})
                     output_stream = container.add_stream(
                         self.video_encoder.vcodec,
                         self.fps,
@@ -1007,19 +875,17 @@ class _CameraEncoderThread(threading.Thread):
                     output_stream.time_base = Fraction(1, self.fps)
 
                 # Encode frame with explicit timestamps
-                if decoded is not None:
-                    video_frame = decoded.reformat(format=self.video_encoder.pix_fmt)
-                elif not self.is_depth:
+                if self._depth_encoder is None:
                     pil_img = Image.fromarray(frame_data)
                     video_frame = av.VideoFrame.from_image(pil_img)
                 else:
                     video_frame = quantize_depth(
                         frame_data,
-                        depth_min=self.video_encoder.depth_min,
-                        depth_max=self.video_encoder.depth_max,
-                        shift=self.video_encoder.shift,
-                        use_log=self.video_encoder.use_log,
-                        video_backend=self.video_encoder.video_backend,
+                        depth_min=self._depth_encoder.depth_min,
+                        depth_max=self._depth_encoder.depth_max,
+                        shift=self._depth_encoder.shift,
+                        use_log=self._depth_encoder.use_log,
+                        video_backend=self._depth_encoder.video_backend,
                     )
                 video_frame.pts = frame_count
                 video_frame.time_base = Fraction(1, self.fps)
@@ -1037,11 +903,8 @@ class _CameraEncoderThread(threading.Thread):
 
                 frame_count += 1
 
-            if self._jpeg_only:
-                self._seal_jpeg_mkv()
-
             # Flush encoder
-            if output_stream is not None:
+            if container is not None and output_stream is not None:
                 packet = output_stream.encode()
                 if packet:
                     container.mux(packet)
@@ -1052,24 +915,17 @@ class _CameraEncoderThread(threading.Thread):
             av.logging.restore_default_callback()
 
             # Get stats and put on result queue
-            if self._jpeg_only or frame_count < 2:
-                self.result_queue.put(("ok", None))
-            else:
+            if frame_count >= 2:
                 stats = stats_tracker.get_statistics()
                 self.result_queue.put(("ok", stats))
+            else:
+                self.result_queue.put(("ok", None))
 
         except Exception as e:
             logger.error(f"Encoder thread error: {e}")
             if container is not None:
                 with contextlib.suppress(Exception):
                     container.close()
-            if self._raw is not None:
-                with contextlib.suppress(Exception):
-                    self._raw.close()
-                    self._raw = None
-            if self._raw_path is not None:
-                with contextlib.suppress(Exception):
-                    self._raw_path.unlink(missing_ok=True)
             self.result_queue.put(("error", str(e)))
 
 
@@ -1092,6 +948,7 @@ class StreamingVideoEncoder:
         depth_encoder: DepthEncoderConfig | None = None,
         queue_maxsize: int = 30,
         encoder_threads: int | None = None,
+        drop_on_full: bool = True,
     ):
         """
         Args:
@@ -1101,16 +958,23 @@ class StreamingVideoEncoder:
             depth_encoder: Video encoder settings applied to all depth cameras,
                 including the depth quantization parameters. When ``None``,
                 :func:`depth_encoder_defaults` is used.
-            queue_maxsize: Max frames to buffer per camera before
-                back-pressure drops frames.
+            queue_maxsize: Max frames to buffer per camera.
             encoder_threads: Number of encoder threads (global setting).
                 ``None`` lets the codec decide.
+            drop_on_full: What to do when a camera's queue is full. ``True``
+                (default) drops the frame, keeping :meth:`feed_frame`
+                non-blocking for live capture, where stalling the control loop
+                is worse than losing a frame. ``False`` waits for a free slot
+                instead, which offline conversion needs: it has no real-time
+                deadline, and a dropped frame there leaves the video shorter
+                than the recorded data.
         """
         self.fps = fps
         self._rgb_encoder = rgb_encoder or rgb_encoder_defaults()
         self._depth_encoder = depth_encoder or depth_encoder_defaults()
         self._encoder_threads = encoder_threads
         self.queue_maxsize = queue_maxsize
+        self.drop_on_full = drop_on_full
 
         self._frame_queues: dict[str, queue.Queue] = {}
         self._result_queues: dict[str, queue.Queue] = {}
@@ -1174,7 +1038,8 @@ class StreamingVideoEncoder:
         A copy of the image is made before enqueueing to prevent race conditions
         with camera drivers that may reuse buffers. If the encoder queue is full
         (encoder can't keep up), the frame is dropped with a warning instead of
-        crashing the recording session.
+        crashing the recording session, unless ``drop_on_full=False`` was passed
+        to the constructor, in which case this blocks until a slot frees up.
 
         Args:
             video_key: The video feature key
@@ -1197,14 +1062,23 @@ class StreamingVideoEncoder:
                 pass
             raise RuntimeError(f"Encoder thread for {video_key} is not alive")
 
+        frame = image.copy()
+
+        if not self.drop_on_full:
+            # Poll rather than block indefinitely: an encoder thread that dies while the
+            # queue is full would otherwise never drain it, hanging the caller forever.
+            while True:
+                try:
+                    self._frame_queues[video_key].put(frame, timeout=1.0)
+                    return
+                except queue.Full:
+                    if not thread.is_alive():
+                        raise RuntimeError(
+                            f"Encoder thread for {video_key} died while waiting to enqueue a frame"
+                        ) from None
+
         try:
-            if isinstance(image, bytes):
-                payload = image
-            elif isinstance(image, bytearray):
-                payload = bytes(image)
-            else:
-                payload = image.copy()
-            self._frame_queues[video_key].put_nowait(payload)
+            self._frame_queues[video_key].put(frame, timeout=0.1)
         except queue.Full:
             self._dropped_frames[video_key] = self._dropped_frames.get(video_key, 0) + 1
             count = self._dropped_frames[video_key]
@@ -1212,7 +1086,8 @@ class StreamingVideoEncoder:
             if count == 1 or count % 10 == 0:
                 logger.warning(
                     f"Encoder queue full for {video_key}, dropped {count} frame(s). "
-                    f"Consider using vcodec='auto' for hardware encoding or increasing encoder_queue_maxsize."
+                    f"Consider using vcodec='auto' for hardware encoding, increasing "
+                    f"encoder_queue_maxsize, or drop_on_full=False when not capturing live."
                 )
 
     def finish_episode(self) -> dict[str, tuple[Path, dict | None]]:
@@ -1227,7 +1102,7 @@ class StreamingVideoEncoder:
         if not self._episode_active:
             raise RuntimeError("No active episode to finish.")
 
-        results = {}
+        results: dict[str, tuple[Path, dict | None]] = {}
 
         # Report dropped frames
         for video_key, count in self._dropped_frames.items():
@@ -1241,7 +1116,6 @@ class StreamingVideoEncoder:
         # Wait for all threads and collect results
         for video_key in self._threads:
             self._threads[video_key].join(timeout=120)
-            self._video_paths[video_key] = self._threads[video_key].video_path
             if self._threads[video_key].is_alive():
                 logger.error(f"Encoder thread for {video_key} did not finish in time")
                 self._stop_events[video_key].set()
@@ -1405,8 +1279,10 @@ def get_video_info(
         video_info["video.codec"] = video_stream.codec.canonical_name
         video_info["video.pix_fmt"] = video_stream.pix_fmt
 
-        # Calculate fps from r_frame_rate
-        video_info["video.fps"] = int(video_stream.base_rate)
+        # base_rate is a rational. int() truncates 30000/1001 (29.97 fps) to 29.
+        # An exact integer rate stays an int so a 30 fps stream is still reported as 30.
+        rate = float(video_stream.base_rate)
+        video_info["video.fps"] = int(rate) if rate.is_integer() else rate
         video_info["video.channels"] = get_pix_fmt_channels(video_stream.pix_fmt)
 
     # Reset logging level
