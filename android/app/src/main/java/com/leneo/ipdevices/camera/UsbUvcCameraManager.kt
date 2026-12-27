@@ -50,72 +50,85 @@ class UsbUvcCameraManager(
         private const val PIXEL_FORMAT_MJPEG = 6
     }
 
+    @Volatile
+    var initError: String? = null
+        private set
+
     fun start() {
         if (client != null) return
-        client = MultiCameraClient(context, object : IDeviceConnectCallBack {
-            override fun onAttachDev(device: UsbDevice?) {
-                device ?: return
-                if (!UsbClassifier.isUvcCamera(device)) return
-                attached[device.deviceId] = device
-                if (cameras.containsKey(device.deviceId)) return
-                val cam = CameraUVC(context, device)
-                cameras[device.deviceId] = cam
-                onChanged()
-                requestPermissionLater(device)
-            }
-
-            override fun onDetachDec(device: UsbDevice?) {
-                device ?: return
-                attached.remove(device.deviceId)
-                cameras.remove(device.deviceId)?.apply {
-                    closeCamera()
-                    setUsbControlBlock(null)
+        initError = null
+        try {
+            client = MultiCameraClient(context, object : IDeviceConnectCallBack {
+                override fun onAttachDev(device: UsbDevice?) {
+                    device ?: return
+                    if (!UsbClassifier.isUvcCamera(device)) return
+                    attached[device.deviceId] = device
+                    if (cameras.containsKey(device.deviceId)) return
+                    val cam = CameraUVC(context, device)
+                    cameras[device.deviceId] = cam
+                    onChanged()
+                    requestPermissionLater(device)
                 }
-                opened.remove(device.deviceId)
-                rawJpeg.remove(device.deviceId)
-                pendingOpen.remove(device.deviceId)
-                ctrlBlocks.remove(device.deviceId)
-                dummyTextures.remove(device.deviceId)?.release()
-                hub.remove("uvc/${device.deviceId}")
-                onChanged()
-            }
 
-            override fun onConnectDev(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
-                device ?: return
-                ctrlBlock ?: return
-                val cam = cameras[device.deviceId] ?: return
-                ctrlBlocks[device.deviceId] = ctrlBlock
-                mainHandler.post { cam.setUsbControlBlock(ctrlBlock) }
-                Log.i(TAG, "UVC ready ${device.deviceId} ${UsbClassifier.displayName(device)}")
-                onChanged()
-                if (pendingOpen.remove(device.deviceId) == true) {
-                    openPreview(device.deviceId)
+                override fun onDetachDec(device: UsbDevice?) {
+                    device ?: return
+                    attached.remove(device.deviceId)
+                    cameras.remove(device.deviceId)?.apply {
+                        closeCamera()
+                        setUsbControlBlock(null)
+                    }
+                    opened.remove(device.deviceId)
+                    rawJpeg.remove(device.deviceId)
+                    pendingOpen.remove(device.deviceId)
+                    ctrlBlocks.remove(device.deviceId)
+                    dummyTextures.remove(device.deviceId)?.release()
+                    hub.remove("uvc/${device.deviceId}")
+                    onChanged()
+                }
+
+                override fun onConnectDev(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
+                    device ?: return
+                    ctrlBlock ?: return
+                    val cam = cameras[device.deviceId] ?: return
+                    ctrlBlocks[device.deviceId] = ctrlBlock
+                    mainHandler.post { cam.setUsbControlBlock(ctrlBlock) }
+                    Log.i(TAG, "UVC ready ${device.deviceId} ${UsbClassifier.displayName(device)}")
+                    onChanged()
+                    if (pendingOpen.remove(device.deviceId) == true) {
+                        openPreview(device.deviceId)
+                    }
+                }
+
+                override fun onDisConnectDec(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
+                    device ?: return
+                    cameras[device.deviceId]?.closeCamera()
+                    opened[device.deviceId] = false
+                    ctrlBlocks.remove(device.deviceId)
+                }
+
+                override fun onCancelDev(device: UsbDevice?) {
+                    device ?: return
+                    errors[device.deviceId] = "USB 权限被拒绝"
+                    onChanged()
+                }
+            })
+            client?.openDebug(false)
+            client?.register()
+            client?.getDeviceList()?.forEach { device ->
+                if (UsbClassifier.isUvcCamera(device)) {
+                    attached[device.deviceId] = device
+                    if (!cameras.containsKey(device.deviceId)) {
+                        cameras[device.deviceId] = CameraUVC(context, device)
+                    }
+                    requestPermissionLater(device)
                 }
             }
-
-            override fun onDisConnectDec(device: UsbDevice?, ctrlBlock: USBMonitor.UsbControlBlock?) {
-                device ?: return
-                cameras[device.deviceId]?.closeCamera()
-                opened[device.deviceId] = false
-                ctrlBlocks.remove(device.deviceId)
-            }
-
-            override fun onCancelDev(device: UsbDevice?) {
-                device ?: return
-                errors[device.deviceId] = "USB 权限被拒绝"
-                onChanged()
-            }
-        })
-        client?.openDebug(false)
-        client?.register()
-        client?.getDeviceList()?.forEach { device ->
-            if (UsbClassifier.isUvcCamera(device)) {
-                attached[device.deviceId] = device
-                if (!cameras.containsKey(device.deviceId)) {
-                    cameras[device.deviceId] = CameraUVC(context, device)
-                }
-                requestPermissionLater(device)
-            }
+        } catch (t: Throwable) {
+            // Gracefully handle missing native libUVCCamera.so on 32-bit armeabi-v7a devices
+            Log.w(TAG, "UVC camera stack unavailable on this device: ${t.message}", t)
+            initError = t.message ?: t.javaClass.simpleName
+            client = null
+            onChanged()
         }
     }
 

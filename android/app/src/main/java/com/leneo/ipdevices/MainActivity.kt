@@ -30,9 +30,12 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.leneo.ipdevices.camera.BuiltinCameraManager
 import com.leneo.ipdevices.databinding.ActivityMainBinding
+import com.leneo.ipdevices.hardware.HardwareControlManager
 import com.leneo.ipdevices.model.BridgeSnapshot
 import com.leneo.ipdevices.model.CameraInfo
+import com.leneo.ipdevices.model.FeatureStatus
 import com.leneo.ipdevices.model.SerialInfo
+import com.leneo.ipdevices.util.BridgePrefs
 import com.leneo.ipdevices.util.CameraPrefs
 import com.leneo.ipdevices.util.NetworkUtils
 import com.leneo.ipdevices.util.SerialPrefs
@@ -43,6 +46,9 @@ class MainActivity : AppCompatActivity() {
     private val baudRates = intArrayOf(9600, 115200, 230400, 460800, 921600, 1_000_000, 2_000_000, 4_000_000)
     private var updatingUi = false
     private var faceOn = false
+    private var pcWritingActive = false
+    private var latestDisplay = HardwareControlManager.DisplayState()
+    private var lastBlinkSeq = 0L
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -52,11 +58,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val optionalPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        render(service?.currentSnapshot())
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = (binder as BridgeService.LocalBinder).service()
             service?.snapshot?.observe(this@MainActivity) { render(it) }
-            service?.pcWriting?.observe(this@MainActivity) { setFace(it == true) }
+            service?.pcWriting?.observe(this@MainActivity) {
+                pcWritingActive = it == true
+                applyDisplayState()
+            }
+            service?.displayState?.observe(this@MainActivity) { state ->
+                latestDisplay = state ?: HardwareControlManager.DisplayState()
+                applyDisplayState()
+            }
             render(service?.currentSnapshot())
         }
 
@@ -100,10 +119,29 @@ class MainActivity : AppCompatActivity() {
             service?.setFacingEnabled("front", checked)
         }
 
-        if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+        handleLaunchIntent(intent)
+        renderLocal()
+    }
+
+    private var pendingDisplayMode: String? = null
+
+    private fun handleLaunchIntent(launchIntent: Intent?) {
+        val displayMode = launchIntent?.getStringExtra("display_mode")
+        if (!displayMode.isNullOrBlank()) {
+            pendingDisplayMode = displayMode
+        }
+        val shouldStart = launchIntent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED ||
+            launchIntent?.getBooleanExtra("autostart", false) == true ||
+            BridgePrefs.startOnBoot(this)
+        if (shouldStart) {
             ensurePermissionsAndStart()
         }
-        renderLocal()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
     }
 
     override fun onStart() {
@@ -136,7 +174,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBridge() {
-        val intent = Intent(this, BridgeService::class.java)
+        val intent = Intent(this, BridgeService::class.java).apply {
+            pendingDisplayMode?.let { putExtra("display_mode", it) }
+        }
+        pendingDisplayMode = null
         try {
             if (Build.VERSION.SDK_INT >= 26) {
                 ContextCompat.startForegroundService(this, intent)
@@ -153,36 +194,69 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopBridge() {
-        setFace(false)
+        pcWritingActive = false
+        latestDisplay = HardwareControlManager.DisplayState()
+        applyDisplayState()
         runCatching { unbindService(connection) }
         service = null
         stopService(Intent(this, BridgeService::class.java))
         renderLocal()
     }
 
-    private fun setFace(on: Boolean) {
-        if (on == faceOn) return
-        faceOn = on
-        binding.robotEyes.visibility = if (on) View.VISIBLE else View.GONE
-        if (on) {
+    private fun applyDisplayState() {
+        val state = latestDisplay
+        val showBlack = state.mode == "black"
+        val showEyes = when (state.mode) {
+            "eyes" -> true
+            "dashboard", "black" -> false
+            else -> pcWritingActive
+        }
+        val fullscreen = showEyes || showBlack
+        binding.blackoutView.visibility = if (showBlack) View.VISIBLE else View.GONE
+        binding.robotEyes.visibility = if (showEyes) View.VISIBLE else View.GONE
+        binding.robotEyes.setExternalGaze(state.gazeX, state.gazeY)
+        binding.robotEyes.setStatusText(state.statusText)
+        if (state.blinkSeq != lastBlinkSeq) {
+            lastBlinkSeq = state.blinkSeq
+            binding.robotEyes.triggerBlink()
+        }
+
+        val lp = window.attributes
+        val targetBrightness = state.brightness?.coerceIn(0f, 1f)
+            ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        if (lp.screenBrightness != targetBrightness) {
+            lp.screenBrightness = targetBrightness
+            window.attributes = lp
+        }
+
+        val keepOn = state.keepScreenOn ?: showEyes
+        if (keepOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            if (Build.VERSION.SDK_INT >= 27) {
-                setShowWhenLocked(true)
-                setTurnScreenOn(true)
-            }
-            WindowCompat.setDecorFitsSystemWindows(window, false)
-            WindowInsetsControllerCompat(window, binding.robotEyes).apply {
-                hide(WindowInsetsCompat.Type.systemBars())
-                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            if (Build.VERSION.SDK_INT >= 27) {
-                setShowWhenLocked(false)
-                setTurnScreenOn(false)
+        }
+
+        if (fullscreen != faceOn) {
+            faceOn = fullscreen
+            if (fullscreen) {
+                if (Build.VERSION.SDK_INT >= 27) {
+                    setShowWhenLocked(true)
+                    setTurnScreenOn(true)
+                }
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                val targetView = if (showBlack) binding.blackoutView else binding.robotEyes
+                WindowInsetsControllerCompat(window, targetView).apply {
+                    hide(WindowInsetsCompat.Type.systemBars())
+                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                if (Build.VERSION.SDK_INT >= 27) {
+                    setShowWhenLocked(false)
+                    setTurnScreenOn(false)
+                }
+                WindowCompat.setDecorFitsSystemWindows(window, true)
+                WindowInsetsControllerCompat(window, binding.root).show(WindowInsetsCompat.Type.systemBars())
             }
-            WindowCompat.setDecorFitsSystemWindows(window, true)
-            WindowInsetsControllerCompat(window, binding.root).show(WindowInsetsCompat.Type.systemBars())
         }
     }
 
@@ -195,14 +269,19 @@ class MainActivity : AppCompatActivity() {
         binding.switchService.isChecked = snap.running
         binding.txtStatus.text = buildStatus(snap)
         bindFacingSwitches(snap)
+        fillFeatures(snap.features)
         val primaryIds = primaryFacingIds(snap.cameras)
         fillCameras(
             binding.listBuiltin,
             snap.cameras.filter { it.kind == "builtin" && it.id !in primaryIds },
             emptyHint = null,
         )
-        fillCameras(binding.listUvc, snap.cameras.filter { it.kind == "uvc" })
-        fillSerial(snap.serial)
+        fillCameras(
+            binding.listUvc,
+            snap.cameras.filter { it.kind == "uvc" },
+            emptyHint = if (snap.features.uvcEnabled) "未检测到" else "已关闭（可在上方模块开关启用）",
+        )
+        fillSerial(snap.serial, snap.features.serialEnabled)
         val idx = baudRates.indexOf(snap.serial.firstOrNull()?.baud ?: 1_000_000)
         if (idx >= 0) binding.spinnerBaud.setSelection(idx)
         updatingUi = false
@@ -212,9 +291,103 @@ class MainActivity : AppCompatActivity() {
         val ips = NetworkUtils.ipv4Addresses(this).ifEmpty { listOf("127.0.0.1") }
         binding.txtStatus.text = "服务未启动\n本机 IP: ${ips.joinToString()}\n启动后 Termux 可用 http://127.0.0.1:8080"
         bindFacingSwitches(null)
+        fillFeatures(
+            FeatureStatus(
+                uvcEnabled = BridgePrefs.uvcEnabled(this),
+                serialEnabled = BridgePrefs.serialEnabled(this),
+                sensorsEnabled = BridgePrefs.sensorsEnabled(this),
+                audioEnabled = BridgePrefs.audioEnabled(this),
+                controlsEnabled = BridgePrefs.controlsEnabled(this),
+                locationEnabled = BridgePrefs.locationEnabled(this),
+                startOnBoot = BridgePrefs.startOnBoot(this),
+            ),
+        )
         binding.listBuiltin.removeAllViews()
         binding.listUvc.removeAllViews()
         binding.listSerial.removeAllViews()
+    }
+
+    private fun fillFeatures(f: FeatureStatus) {
+        val container = binding.listFeatures
+        container.removeAllViews()
+        val rows = listOf(
+            Triple("sensors", "传感器 / Sensors (${f.sensorCount})", "/sensors · /sensors/stream" + if (f.sensorListening) " · 采集中" else " · 按需采集") to f.sensorsEnabled,
+            Triple("audio", "音频 / Audio", "/audio/mic.wav · /audio/play · /audio/tts") to f.audioEnabled,
+            Triple("controls", "硬件控制 / Controls", "/torch · /vibrate · /display · /eyes") to f.controlsEnabled,
+            Triple("location", "定位 / GNSS Location", "按需附加 GPS / 网络位置到 /sensors") to f.locationEnabled,
+            Triple("uvc", "USB 摄像头 (UVC)", "外接 USB 摄像头转发（不需要可关闭）") to f.uvcEnabled,
+            Triple("serial", "USB 串口 / Serial", "USB-UART 转 TCP（不需要可关闭）") to f.serialEnabled,
+            Triple("start_on_boot", "开机自启 / Start on Boot", "设备重启后自动启动后台桥接服务") to f.startOnBoot,
+        )
+        rows.forEach { (meta, checked) ->
+            val (key, title, subtitle) = meta
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(16, 12, 16, 12)
+                setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.card))
+            }
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            textCol.addView(TextView(this).apply {
+                text = title
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
+                textSize = 15f
+            })
+            textCol.addView(TextView(this).apply {
+                text = subtitle
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
+                textSize = 12f
+            })
+            row.addView(textCol)
+            row.addView(MaterialSwitch(this).apply {
+                isChecked = checked
+                setOnCheckedChangeListener { _, isChecked ->
+                    if (updatingUi) return@setOnCheckedChangeListener
+                    if (isChecked) requestOptionalPermissionIfNeeded(key)
+                    val svc = service
+                    if (svc != null) {
+                        svc.setFeatureEnabled(key, isChecked)
+                    } else {
+                        persistFeatureLocal(key, isChecked)
+                        renderLocal()
+                    }
+                }
+            })
+            val itemLp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = 8 }
+            container.addView(row, itemLp)
+        }
+    }
+
+    private fun persistFeatureLocal(key: String, enabled: Boolean) {
+        when (key) {
+            "uvc" -> BridgePrefs.setUvcEnabled(this, enabled)
+            "serial" -> BridgePrefs.setSerialEnabled(this, enabled)
+            "sensors" -> BridgePrefs.setSensorsEnabled(this, enabled)
+            "audio" -> BridgePrefs.setAudioEnabled(this, enabled)
+            "controls" -> BridgePrefs.setControlsEnabled(this, enabled)
+            "location" -> BridgePrefs.setLocationEnabled(this, enabled)
+            "start_on_boot" -> BridgePrefs.setStartOnBoot(this, enabled)
+        }
+    }
+
+    private fun requestOptionalPermissionIfNeeded(feature: String) {
+        val perms = when (feature) {
+            "audio" -> listOf(Manifest.permission.RECORD_AUDIO)
+            "location" -> listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            else -> emptyList()
+        }
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            optionalPermissionLauncher.launch(missing.toTypedArray())
+        }
     }
 
     private fun bindFacingSwitches(snap: BridgeSnapshot?) {
@@ -316,8 +489,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun fillSerial(items: List<SerialInfo>) {
+    private fun fillSerial(items: List<SerialInfo>, enabled: Boolean = true) {
         binding.listSerial.removeAllViews()
+        if (!enabled) {
+            binding.listSerial.addView(hint("已关闭（可在上方模块开关启用）"))
+            return
+        }
         if (items.isEmpty()) {
             binding.listSerial.addView(hint("未检测到 USB 串口。插入 CH340 / CP2102 / FTDI / CDC 后点刷新。"))
             return

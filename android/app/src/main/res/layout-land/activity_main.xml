@@ -195,6 +195,21 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="16dp"
+                    android:text="功能模块开关"
+                    android:textColor="@color/text"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:id="@+id/listFeatures"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
                     android:text="USB 摄像头 (UVC)"
                     android:textColor="@color/text"
                     android:textStyle="bold" />
@@ -268,6 +283,15 @@
             </LinearLayout>
         </ScrollView>
     </LinearLayout>
+
+    <View
+        android:id="@+id/blackoutView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone" />
 
     <com.leneo.ipdevices.ui.RobotEyesView
         android:id="@+id/robotEyes"

@@ -21,18 +21,44 @@ class RobotEyesView @JvmOverloads constructor(
     private val eyePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val pupilPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
     private val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x66FFFFFF }
+    private val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xCC9CA3AF.toInt()
+        textAlign = Paint.Align.CENTER
+    }
     private val eye = RectF()
 
     private var gazeX = 0f
     private var gazeY = 0f
     private var targetX = 0f
     private var targetY = 0f
+    private var externalGazeX: Float? = null
+    private var externalGazeY: Float? = null
+    private var statusText: String? = null
     private var nextGazeNs = 0L
     private var nextBlinkNs = 0L
     private var blinkStartNs = 0L
     private var blinking = false
     private var lastFrameNs = 0L
     private var running = false
+
+    fun setExternalGaze(x: Float?, y: Float?) {
+        externalGazeX = x?.coerceIn(-1f, 1f)
+        externalGazeY = y?.coerceIn(-1f, 1f)
+        if (externalGazeX != null) targetX = externalGazeX!!
+        if (externalGazeY != null) targetY = externalGazeY!!
+        invalidate()
+    }
+
+    fun triggerBlink() {
+        blinking = true
+        blinkStartNs = System.nanoTime()
+        invalidate()
+    }
+
+    fun setStatusText(text: String?) {
+        statusText = text?.takeIf { it.isNotBlank() }
+        invalidate()
+    }
 
     private val frame = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -77,7 +103,10 @@ class RobotEyesView @JvmOverloads constructor(
     private fun step(now: Long) {
         val dt = if (lastFrameNs == 0L) 0.016f else ((now - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
         lastFrameNs = now
-        if (now >= nextGazeNs) {
+        if (externalGazeX != null || externalGazeY != null) {
+            targetX = externalGazeX ?: 0f
+            targetY = externalGazeY ?: 0f
+        } else if (now >= nextGazeNs) {
             val spot = GAZE.random()
             targetX = spot.first
             targetY = spot.second
@@ -103,6 +132,10 @@ class RobotEyesView @JvmOverloads constructor(
         val open = blinkOpen()
         drawEye(canvas, w * 0.5f - gap * 0.5f - eyeW * 0.5f, cy, eyeW, eyeH, open)
         drawEye(canvas, w * 0.5f + gap * 0.5f + eyeW * 0.5f, cy, eyeW, eyeH, open)
+        statusText?.let { msg ->
+            statusPaint.textSize = min(w, h) * 0.048f
+            canvas.drawText(msg, w * 0.5f, h * 0.88f, statusPaint)
+        }
     }
 
     private fun blinkOpen(): Float {

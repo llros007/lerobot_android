@@ -30,8 +30,22 @@
 
 ## 为什么用手机
 
-1. 手机自带高性能屏幕、摄像头、NPU、IMU、GNSS、5G、Wi-Fi 和指南针。这些不用再单独买、单独接线。
-2. 这些传感器现在还没有对外发布。见下面的待办。
+1. 手机自带高性能屏幕、摄像头、NPU、IMU、GNSS、5G、Wi-Fi、麦克风、扬声器、闪光灯、振动马达和指南针。这些不用再单独买、单独接线。
+2. 所有内置传感器、音频收发、闪光灯、振动马达以及屏幕/机器人眼睛界面现已通过同一 8080 HTTP 桥接对外暴露，并可在 App 界面或 `POST /config` 按需开关各子系统。
+
+## 传感器、音频、硬件控制与子系统开关
+
+App 界面及 `GET`/`POST /config` 提供每个子系统的独立开关，未开启或无客户端访问时自动休眠以降低功耗：
+
+| 子系统 | 接口 | 说明 |
+| --- | --- | --- |
+| 内置摄像头 | `GET /cam/<back\|front\|id>/mjpeg`、`.../snapshot`、`GET/POST /cam/config` | 支持在线调整分辨率、帧率、JPEG 质量、`jpeg`/`yuv`、AE 锁定和曝光补偿 |
+| 全部传感器 | `GET /sensors/list`、`GET /sensors`、`GET /sensors/stream?hz=50&format=ndjson\|sse` | 自动枚举全部 `Sensor.TYPE_ALL` 硬件传感器、姿态解算、电池与温度遥测、可选 GNSS；按需启动并在空闲 30 秒后自动关闭 |
+| 双向音频 | `GET /audio/mic.wav`、`GET /audio/mic.pcm`、`POST /audio/play`、`GET/POST /audio/volume`、`POST /audio/tts` | 按需采集麦克风 WAV/PCM 流，以及流式扬声器播放与 TTS |
+| 硬件与屏幕 | `GET/POST /torch?on=1\|0`、`GET/POST /vibrate?ms=150`、`GET/POST /display`、`GET/POST /eyes` | 与 Camera2 协同的闪光灯控制（推流期间可用）、振动反馈、屏幕模式（`auto`/`dashboard`/`eyes`/`black`、视线与状态文案） |
+| 子系统配置 | `GET/POST /config` | 持久化开关 `back_camera`、`front_camera`、`uvc`、`serial`、`sensors`、`audio`、`controls`、`location`、`start_on_boot` 及相机/传感器参数 |
+
+Python 端提供了零外部依赖的客户端 `lerobot/src/lerobot/robots/so_follower/phone_bridge.py`（`PhoneBridgeClient`、`SensorStream`）。
 
 ## 待办
 

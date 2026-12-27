@@ -173,6 +173,29 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
+            android:text="功能模块开关"
+            android:textColor="@color/text"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="按需开启传感器、音频、硬件控制、USB 摄像头或串口；也可通过 /config 远程切换。"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
+
+        <LinearLayout
+            android:id="@+id/listFeatures"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="vertical" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
             android:text="USB 摄像头 (UVC)"
             android:textColor="@color/text"
             android:textStyle="bold" />
@@ -245,6 +268,15 @@
             android:textSize="12sp" />
     </LinearLayout>
 </ScrollView>
+
+    <View
+        android:id="@+id/blackoutView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone" />
 
     <com.leneo.ipdevices.ui.RobotEyesView
         android:id="@+id/robotEyes"

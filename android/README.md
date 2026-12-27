@@ -20,6 +20,10 @@
 | 抓拍 | JPEG | `.../snapshot` |
 | 第一路 USB 串口 | 手机 30 Hz 主机，电脑用 `host://<IP>` | 命令 9101，状态 9102 |
 | 其余 USB 串口 | 原始 TCP 双向 | `tcp://<IP>:9000` 起 |
+| 全部传感器 | JSON / NDJSON / SSE | `http://<IP>:8080/sensors/list`, `/sensors`, `/sensors/stream?hz=50` |
+| 双向音频 | WAV / PCM / TTS | `http://<IP>:8080/audio/mic.wav`, `/audio/play`, `/audio/volume`, `/audio/tts` |
+| 硬件与显示控制 | JSON HTTP | `http://<IP>:8080/torch`, `/vibrate`, `/display`, `/eyes` |
+| 子系统开关与配置 | JSON HTTP | `http://<IP>:8080/config`, `/cam/config` |
 | 设备列表 | JSON | `http://<IP>:8080/info.json` |
 | 网页预览 | HTML | `http://<IP>:8080/` |
 
@@ -62,9 +66,13 @@ LeRobot 的单臂遥操和录制写在仓库根目录的 `README.md`。相机地
 
 ```
 app/src/main/java/com/leneo/ipdevices/
-  BridgeService.kt          前台服务
+  BridgeService.kt                 前台服务
   camera/BuiltinCameraManager.kt   Camera2 内置摄像头
   camera/UsbUvcCameraManager.kt    AUSBC USB 摄像头
   serial/UsbSerialManager.kt       usb-serial-for-android + TCP
-  net/HttpBridgeServer.kt          MJPEG / JSON HTTP
+  sensor/SensorBridgeManager.kt    全传感器 / 电池 / 温度 / GNSS
+  audio/AudioBridgeManager.kt      按需麦克风流 / 扬声器播放 / TTS
+  hardware/HardwareControlManager.kt 闪光灯 / 振动 / 屏幕与眼睛状态
+  net/HttpBridgeServer.kt          MJPEG / JSON / 扩展 HTTP 路由
+  util/BridgePrefs.kt              子系统开关与配置持久化
 ```

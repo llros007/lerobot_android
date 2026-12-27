@@ -30,8 +30,31 @@ A debug APK is in [`release/lerobot-android-debug.apk`](release/lerobot-android-
 
 ## Why a phone
 
-1. The phone already has a screen, cameras, an NPU, an IMU, GNSS, 5G, Wi-Fi, and a compass. Those parts do not have to be bought and wired one by one.
-2. Those sensors are not published yet. See the list below.
+1. The phone already has a screen, cameras, an NPU, an IMU, GNSS, 5G, Wi-Fi, microphone, speaker, flashlight, vibrator, and a compass. Those parts do not have to be bought and wired one by one.
+2. All built-in sensors, audio I/O, flashlight, haptics, and screen/eyes HUD can now be exposed over the same port `8080` HTTP bridge, with per-subsystem toggle switches in the app UI and via `POST /config`.
+
+## Phone sensors, audio, hardware controls & subsystem toggles
+
+Every subsystem has a toggle switch in the phone app (and at `GET`/`POST /config`) so unused hardware stays idle (0% CPU/power):
+
+| Subsystem | Endpoints | Notes |
+| --- | --- | --- |
+| Built-in cameras | `GET /cam/<back\|front\|id>/mjpeg`, `.../snapshot`, `GET/POST /cam/config` | Configurable `width`, `height`, `fps`, `quality`, `format` (`jpeg` / `yuv`), `ae_lock`, `exposure_comp` |
+| All Android sensors | `GET /sensors/list`, `GET /sensors`, `GET /sensors/stream?hz=50&format=ndjson\|sse` | Dynamic discovery (`TYPE_ALL`: accel, gyro, mag, orientation, light, proximity, pressure, etc.), derived roll/pitch/yaw, battery & thermal telemetry, opt-in GNSS; demand-driven with 30 s idle auto-off |
+| Audio I/O | `GET /audio/mic.wav`, `GET /audio/mic.pcm`, `POST /audio/play`, `GET/POST /audio/volume`, `POST /audio/tts` | On-demand `AudioRecord` mic stream (PCM/WAV) and streaming `AudioTrack` speaker playback |
+| Hardware controls | `GET/POST /torch?on=1\|0`, `GET/POST /vibrate?ms=150`, `GET/POST /display`, `GET/POST /eyes` | Coordinated Camera2 torch (works even while streaming), haptics, and display mode (`auto` / `dashboard` / `eyes` / `black`, gaze, status text, brightness) |
+| Config & toggles | `GET/POST /config` | Persist and toggle `back_camera`, `front_camera`, `uvc`, `serial`, `sensors`, `audio`, `controls`, `location`, `start_on_boot`, camera & sensor settings |
+
+A zero-dependency Python client (`PhoneBridgeClient`, `SensorStream`) is provided in `lerobot/src/lerobot/robots/so_follower/phone_bridge.py`:
+
+```python
+from lerobot.robots.so_follower.phone_bridge import PhoneBridgeClient
+
+phone = PhoneBridgeClient("http://<phone-ip>:8080")
+print(phone.read_sensors()["derived"])
+phone.torch(True)
+phone.display(mode="eyes", text="Ready", blink=True)
+```
 
 ## To do
 
