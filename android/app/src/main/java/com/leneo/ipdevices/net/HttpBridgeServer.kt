@@ -260,9 +260,11 @@ class HttpBridgeServer(
             writeText(out, 404, "text/plain; charset=utf-8", "unknown camera path $path")
             return
         }
+        // The camera sleeps without viewers, and the hub keeps its last frame from before that.
+        val before = hub.lastSeq(streamId)
         hub.addViewer(streamId)
         val first = try {
-            waitFrame(streamId, 0L, 12_000)
+            waitFrame(streamId, before, 12_000)
         } catch (e: Exception) {
             hub.removeViewer(streamId)
             throw e
@@ -281,7 +283,7 @@ class HttpBridgeServer(
                 "Connection: close\r\n\r\n"
             ).toByteArray()
         out.write(header)
-        var seq = 0L
+        var seq = before
         try {
             while (running.get()) {
                 val frame = waitFrame(streamId, seq, 3_000) ?: hub.latest(streamId) ?: break
@@ -304,9 +306,10 @@ class HttpBridgeServer(
     private fun writeSnapshot(out: OutputStream, path: String) {
         val streamId = resolveStream(path.replace("/snapshot", "/mjpeg").replace(".jpg", "/mjpeg"))
             ?: resolveStream(path)
+        val before = streamId?.let { hub.lastSeq(it) } ?: 0L
         if (streamId != null) hub.addViewer(streamId)
         val frame = try {
-            streamId?.let { waitFrame(it, 0L, 5_000) }
+            streamId?.let { waitFrame(it, before, 5_000) }
         } finally {
             if (streamId != null) hub.removeViewer(streamId)
         }
