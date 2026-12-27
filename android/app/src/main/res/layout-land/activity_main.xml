@@ -52,10 +52,12 @@
                     android:textSize="16sp"
                     android:textStyle="bold" />
 
+                <!-- Shows whether the service runs. Restored after a rotation, an old "off" would stop it. -->
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/switchService"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content" />
+                    android:layout_height="wrap_content"
+                    android:saveEnabled="false" />
             </LinearLayout>
 
             <ScrollView
