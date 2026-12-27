@@ -365,6 +365,9 @@ def validate_feature_image_or_video(
             error_message += f"The feature '{name}' of shape '{actual_shape}' does not have the expected shape '{(c, h, w)}' or '{(h, w, c)}'.\n"
     elif isinstance(value, PILImage.Image):
         pass
+    elif isinstance(value, (bytes, bytearray)) and value[:2] == b"\xff\xd8":
+        # JPEG passthrough. Shape is checked when the encoder decodes the packet.
+        pass
     else:
         error_message += f"The feature '{name}' is expected to be of type 'PIL.Image' or 'np.ndarray' channel first or channel last, but type '{type(value)}' provided instead.\n"
 

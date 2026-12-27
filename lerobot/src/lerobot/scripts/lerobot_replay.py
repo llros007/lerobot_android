@@ -57,6 +57,7 @@ from lerobot.robots import (  # noqa: F401
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
+    bi_xlerobot,
     bi_yam_follower,
     check_control_rate,
     earthrover_mini_plus,
@@ -71,6 +72,7 @@ from lerobot.robots import (  # noqa: F401
     sim_robot,
     so_follower,
     unitree_g1,
+    xlerobot,
     yam_follower,
 )
 from lerobot.utils.constants import ACTION

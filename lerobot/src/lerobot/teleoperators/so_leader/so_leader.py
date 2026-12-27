@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import logging
+import threading
 import time
 
 from lerobot.motors import (
@@ -73,6 +74,10 @@ class SOLeader(Teleoperator):
             },
             calibration=self.calibration,
         )
+        self._poll_stop = threading.Event()
+        self._poll_lock = threading.Lock()
+        self._polled_action: dict[str, float] | None = None
+        self._poll_thread: threading.Thread | None = None
 
     @property
     def action_features(self) -> dict[str, type]:
@@ -96,6 +101,10 @@ class SOLeader(Teleoperator):
             self.calibrate()
 
         self.configure()
+        # Calibration reads raw ticks itself. The poll normalizes degrees and
+        # cannot start until a calibration file exists.
+        if self.calibration:
+            self._start_action_poll()
         logger.info(f"{self} connected.")
 
     @property
@@ -129,12 +138,48 @@ class SOLeader(Teleoperator):
 
     @check_if_not_connected
     def get_action(self) -> dict[str, float]:
-        start = time.perf_counter()
+        # USB sync_read occasionally waits out the packet timeout (~50 ms).
+        # That single wait is what drops a 30 Hz tick to ~20 Hz. The poll
+        # thread absorbs it; the control loop only copies the latest sample.
+        with self._poll_lock:
+            action = self._polled_action
+        if action is None:
+            action = self._read_action()
+        return dict(action)
+
+    def _read_action(self) -> dict[str, float]:
         action = self.bus.sync_read("Present_Position", num_retry=self.config.num_read_retries)
-        action = {f"{motor}.pos": val for motor, val in action.items()}
-        dt_ms = (time.perf_counter() - start) * 1e3
-        logger.debug(f"{self} read action: {dt_ms:.1f}ms")
-        return action
+        return {f"{motor}.pos": val for motor, val in action.items()}
+
+    def _start_action_poll(self) -> None:
+        self._poll_stop.clear()
+        self._polled_action = self._read_action()
+        self._poll_thread = threading.Thread(target=self._poll_actions, name="so-leader-poll", daemon=True)
+        self._poll_thread.start()
+
+    def _poll_actions(self) -> None:
+        while not self._poll_stop.is_set():
+            start = time.perf_counter()
+            try:
+                action = self.bus.sync_read("Present_Position", num_retry=0)
+                action = {f"{motor}.pos": val for motor, val in action.items()}
+            except Exception:
+                if self._poll_stop.is_set():
+                    return
+                self._poll_stop.wait(0.02)
+                continue
+            with self._poll_lock:
+                self._polled_action = action
+            delay = 0.005 - (time.perf_counter() - start)
+            if delay > 0:
+                self._poll_stop.wait(delay)
+
+    def _stop_action_poll(self) -> None:
+        self._poll_stop.set()
+        thread = self._poll_thread
+        self._poll_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
 
     @check_if_not_connected
     def send_feedback(self, feedback: dict[str, float]) -> None:
@@ -144,6 +189,7 @@ class SOLeader(Teleoperator):
 
     @check_if_not_connected
     def disconnect(self) -> None:
+        self._stop_action_poll()
         self.bus.disconnect()
         logger.info(f"{self} disconnected.")
 

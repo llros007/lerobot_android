@@ -47,6 +47,7 @@ from lerobot.configs import (
     depth_encoder_defaults,
     rgb_encoder_defaults,
 )
+from lerobot.configs.video import orient_swaps_wh, parse_video_orient
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .depth_utils import MM_PER_METRE, dequantize_depth, quantize_depth
@@ -797,13 +798,122 @@ def concatenate_video_files(
     Path(tmp_concatenate_path).unlink()
 
 
-class _CameraEncoderThread(threading.Thread):
-    """A thread that encodes video frames streamed via a queue into an MP4 file.
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    """Read width and height from a JPEG SOF marker. Does not decode the image."""
+    i = 2
+    n = len(data)
+    while i + 8 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if i + 2 > n:
+            break
+        seglen = int.from_bytes(data[i : i + 2], "big")
+        if marker in (0xC0, 0xC1, 0xC2) and i + 7 <= n:
+            height = int.from_bytes(data[i + 3 : i + 5], "big")
+            width = int.from_bytes(data[i + 5 : i + 7], "big")
+            return width, height
+        i += seglen
+    raise ValueError(f"JPEG of {n} bytes has no SOF marker")
 
-    One instance is created per camera per episode. Frames are received as numpy arrays
-    from the main thread, encoded in real-time using PyAV (which releases the GIL during
-    encoding), and written to disk. Stats are computed incrementally using
-    RunningQuantileStats and returned via result_queue.
+
+def _mux_encoded(container, packets) -> None:
+    if not packets:
+        return
+    if isinstance(packets, (list, tuple)):
+        for packet in packets:
+            container.mux(packet)
+    else:
+        container.mux(packets)
+
+
+def _apply_orient(frame, ops: list[str]):
+    """Rotate or flip one decoded frame. Ops are canonical names from parse_video_orient."""
+    if not ops:
+        return frame
+    image = frame.to_ndarray(format="rgb24")
+    for op in ops:
+        if op == "rot90":
+            image = np.rot90(image, k=-1)
+        elif op == "rot180":
+            image = np.rot90(image, k=2)
+        elif op == "rot270":
+            image = np.rot90(image, k=1)
+        elif op == "hflip":
+            image = np.fliplr(image)
+        elif op == "vflip":
+            image = np.flipud(image)
+    return av.VideoFrame.from_ndarray(np.ascontiguousarray(image), format="rgb24")
+
+
+def transcode_mkv_to_mp4(
+    src: Path,
+    dst: Path,
+    fps: int,
+    video_encoder: VideoEncoderConfig,
+    encoder_threads: int | None = None,
+    *,
+    manage_log_level: bool = True,
+) -> None:
+    """Decode an MJPEG Matroska file and write an MP4 with the dataset encoder."""
+    # JPEG is full-range YUV. swscale warns once per frame unless this is ERROR.
+    previous_level = av.logging.get_level() if manage_log_level else None
+    if manage_log_level:
+        av.logging.set_level(av.logging.ERROR)
+    inp = av.open(str(src))
+    try:
+        in_stream = inp.streams.video[0]
+        ops = parse_video_orient(getattr(video_encoder, "orient", ""))
+        width = in_stream.codec_context.width
+        height = in_stream.codec_context.height
+        if orient_swaps_wh(ops):
+            width, height = height, width
+        if ops:
+            logger.info("MP4 orient %s (%sx%s)", ",".join(ops), width, height)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        out = av.open(str(dst), "w")
+        try:
+            out_stream = out.add_stream(
+                video_encoder.vcodec,
+                fps,
+                options=video_encoder.get_codec_options(encoder_threads, as_strings=True),
+            )
+            out_stream.pix_fmt = video_encoder.pix_fmt
+            out_stream.width = width
+            out_stream.height = height
+            out_stream.time_base = Fraction(1, fps)
+            count = 0
+            for frame in inp.decode(in_stream):
+                if ops:
+                    frame = _apply_orient(frame, ops)
+                video_frame = frame.reformat(format=video_encoder.pix_fmt)
+                video_frame.pts = count
+                video_frame.time_base = Fraction(1, fps)
+                _mux_encoded(out, out_stream.encode(video_frame))
+                count += 1
+            _mux_encoded(out, out_stream.encode())
+        finally:
+            out.close()
+    finally:
+        inp.close()
+        if manage_log_level:
+            av.logging.set_level(av.logging.WARNING if previous_level is None else previous_level)
+            av.logging.restore_default_callback()
+
+
+class _CameraEncoderThread(threading.Thread):
+    """A thread that writes camera frames streamed via a queue.
+
+    JPEG bytes are muxed into MKV as-is (no decode). Numpy frames are encoded to MP4.
+    One instance is created per camera per episode.
     """
 
     def __init__(
@@ -827,6 +937,67 @@ class _CameraEncoderThread(threading.Thread):
         self.result_queue = result_queue
         self.stop_event = stop_event
         self.encoder_threads = encoder_threads
+        self._jpeg_only = False
+        self._jpeg_pts = 0
+        self._raw = None
+        self._raw_path: Path | None = None
+        self._jpeg_wh: tuple[int, int] | None = None
+
+    def _mux_jpeg(self, data: bytes) -> None:
+        """Append one JPEG. Matroska is built after the episode so PyAV stays off the 30 Hz loop."""
+        if self._raw is None:
+            width, height = _jpeg_size(data)
+            self._jpeg_wh = (width, height)
+            raw_path = Path(self.video_path).with_suffix(".jseq")
+            raw_path.parent.mkdir(parents=True, exist_ok=True)
+            self._raw_path = raw_path
+            self._raw = open(raw_path, "wb", buffering=8 * 1024 * 1024)
+            self.video_path = Path(self.video_path).with_suffix(".mkv")
+            self._jpeg_only = True
+            logger.info("Buffering JPEG for %s (%sx%s)", self.video_path.name, width, height)
+        self._raw.write(len(data).to_bytes(4, "little"))
+        self._raw.write(data)
+        self._jpeg_pts += 1
+
+    def _seal_jpeg_mkv(self) -> None:
+        raw = self._raw
+        self._raw = None
+        if raw is None or self._raw_path is None or self._jpeg_wh is None:
+            return
+        raw.flush()
+        raw.close()
+        width, height = self._jpeg_wh
+        previous_level = av.logging.get_level()
+        av.logging.set_level(av.logging.ERROR)
+        container = av.open(str(self.video_path), "w", format="matroska")
+        try:
+            stream = container.add_stream("mjpeg", rate=self.fps)
+            stream.width = width
+            stream.height = height
+            stream.pix_fmt = "yuvj420p"
+            stream.time_base = Fraction(1, self.fps)
+            pts = 0
+            with open(self._raw_path, "rb") as src:
+                while True:
+                    header = src.read(4)
+                    if len(header) < 4:
+                        break
+                    size = int.from_bytes(header, "little")
+                    data = src.read(size)
+                    if len(data) < size:
+                        break
+                    packet = av.Packet(data)
+                    packet.pts = pts
+                    packet.dts = pts
+                    packet.time_base = Fraction(1, self.fps)
+                    packet.stream = stream
+                    container.mux(packet)
+                    pts += 1
+            logger.info("Sealed %s frames into %s", pts, self.video_path.name)
+        finally:
+            container.close()
+            av.logging.set_level(av.logging.WARNING if previous_level is None else previous_level)
+            self._raw_path.unlink(missing_ok=True)
 
     def run(self) -> None:
         from .compute_stats import RunningQuantileStats, auto_downsample_height_width
@@ -851,8 +1022,19 @@ class _CameraEncoderThread(threading.Thread):
                     # Sentinel: flush and close
                     break
 
-                # Ensure HWC (RGB or depth) uint8 (RGB only) numpy array
-                if isinstance(frame_data, np.ndarray):
+                jpeg_bytes = frame_data if isinstance(frame_data, (bytes, bytearray)) else None
+                if jpeg_bytes is not None:
+                    if self._depth_encoder is not None:
+                        raise RuntimeError("JPEG passthrough is not supported for depth cameras")
+                    try:
+                        self._mux_jpeg(bytes(jpeg_bytes))
+                    except ValueError as exc:
+                        logger.warning("skip bad JPEG (%s bytes): %s", len(jpeg_bytes), exc)
+                        continue
+                    frame_count += 1
+                    continue
+                elif isinstance(frame_data, np.ndarray):
+                    # Ensure HWC (RGB or depth) uint8 (RGB only) numpy array
                     if frame_data.ndim == 3 and frame_data.shape[0] in (1, 3):
                         # CHW -> HWC
                         frame_data = frame_data.transpose(1, 2, 0)
@@ -903,6 +1085,9 @@ class _CameraEncoderThread(threading.Thread):
 
                 frame_count += 1
 
+            if self._jpeg_only:
+                self._seal_jpeg_mkv()
+
             # Flush encoder
             if container is not None and output_stream is not None:
                 packet = output_stream.encode()
@@ -915,17 +1100,24 @@ class _CameraEncoderThread(threading.Thread):
             av.logging.restore_default_callback()
 
             # Get stats and put on result queue
-            if frame_count >= 2:
+            if self._jpeg_only or frame_count < 2:
+                self.result_queue.put(("ok", None))
+            else:
                 stats = stats_tracker.get_statistics()
                 self.result_queue.put(("ok", stats))
-            else:
-                self.result_queue.put(("ok", None))
 
         except Exception as e:
             logger.error(f"Encoder thread error: {e}")
             if container is not None:
                 with contextlib.suppress(Exception):
                     container.close()
+            if self._raw is not None:
+                with contextlib.suppress(Exception):
+                    self._raw.close()
+                    self._raw = None
+            if self._raw_path is not None:
+                with contextlib.suppress(Exception):
+                    self._raw_path.unlink(missing_ok=True)
             self.result_queue.put(("error", str(e)))
 
 
@@ -1062,7 +1254,8 @@ class StreamingVideoEncoder:
                 pass
             raise RuntimeError(f"Encoder thread for {video_key} is not alive")
 
-        frame = image.copy()
+        # JPEG bytes from a camera are immutable: nothing to copy.
+        frame = bytes(image) if isinstance(image, (bytes, bytearray)) else image.copy()
 
         if not self.drop_on_full:
             # Poll rather than block indefinitely: an encoder thread that dies while the
@@ -1116,6 +1309,7 @@ class StreamingVideoEncoder:
         # Wait for all threads and collect results
         for video_key in self._threads:
             self._threads[video_key].join(timeout=120)
+            self._video_paths[video_key] = self._threads[video_key].video_path
             if self._threads[video_key].is_alive():
                 logger.error(f"Encoder thread for {video_key} did not finish in time")
                 self._stop_events[video_key].set()

@@ -24,7 +24,7 @@ The phone encodes each camera frame as JPEG and streams MJPEG, instead of sendin
 
 Putting the serial link on the PC means every tick reads and writes across Wi-Fi. Each tick waits for a round trip, and the loop falls below 30 Hz. The read and write now stay on the phone, next to USB. The PC only exchanges the newest goal and the newest state, so Wi-Fi delay sits outside the servo period.
 
-`lerobot/` is the [Hugging Face LeRobot](https://github.com/huggingface/lerobot) tree at tag **v0.6.1** (commit `7e241bd63`), plus the XLeRobot robot, the phone host client, and an MJPEG camera. Dependencies match the upstream `pyproject.toml`. Python **3.12** is required. This folder does not include the upstream Git history. `android/` is the phone app.
+`lerobot/` is the [Hugging Face LeRobot](https://github.com/huggingface/lerobot) tree at tag **v0.7.1** (commit `059f344`), plus the XLeRobot robot, the phone host client, and an MJPEG camera. Dependencies match the upstream `pyproject.toml`. Python **3.12** is required. This folder does not include the upstream Git history. `android/` is the phone app.
 
 A debug APK is in [`release/lerobot-android-debug.apk`](release/lerobot-android-debug.apk).
 
@@ -65,16 +65,16 @@ phone.display(mode="eyes", text="Ready", blink=True)
 ```bash
 conda create -n lerobot python=3.12 -y
 conda activate lerobot
-pip install -e "lerobot[feetech]"
+pip install -e "lerobot[feetech,core_scripts]"
 ```
 
-`lerobot[feetech]` is the same hardware extra upstream uses for Feetech STS servos. The rest of the environment matches the official package.
+`feetech` is the hardware extra upstream uses for Feetech STS servos, and `core_scripts` brings the keyboard and dataset recording. The rest of the environment matches the official package.
 
 ## 2. Phone
 
 Build and install `android/` (JDK 17). On the phone, turn on OTG, allow camera, notification, and USB permission, then start the foreground bridge service. If the camera and the serial adapter share one OTG port, use a USB hub.
 
-The follower arm's USB serial adapter plugs into the phone. The first serial port is driven on the phone (command port 9101, state port 9102). Extra serial adapters stay raw TCP from port 9000. The leader arm plugs into the computer, not the phone.
+The follower arm's USB serial adapter plugs into the phone. The first serial port is driven on the phone (command port 9101, state port 9102). Extra serial adapters stay raw TCP from port 9000, but LeRobot 0.7.1 can no longer open them: its motor bus needs a real serial port. The leader arm plugs into the computer, not the phone.
 
 The phone and the computer must be on the same LAN. The app shows the phone IP. Open `http://<phone-ip>:8080/info.json` and copy the camera URLs from there. `width`, `height`, and `fps` are required on every camera. `warmup_s: 10` covers a slow first open of a USB camera.
 
@@ -110,7 +110,7 @@ lerobot-calibrate \
 
 ## 4. Teleoperate one arm
 
-Keep this terminal focused. `i` / `k` drive forward and back, `u` / `o` turn left and right, `n` / `m` raise and lower speed. `<phone-ip>` is the address shown in the app.
+The keyboard and the leader arm are combined by LeRobot's own `composite` teleoperator. `w` / `s` drive forward and back, `z` / `x` turn left and right, `+` / `-` raise and lower speed. `--teleop.mapping.key_bindings` changes the keys. For a gamepad, install the `gamepad` extra and use `--teleop.base.type=gamepad --teleop.base.use_gripper=false`. `<phone-ip>` is the address shown in the app.
 
 ```bash
 conda activate lerobot
@@ -118,9 +118,11 @@ lerobot-teleoperate \
   --robot.type=xlerobot \
   --robot.port=host://<phone-ip> \
   --robot.id=<robot-id> \
-  --teleop.type=so101_leader \
-  --teleop.port=<leader-port> \
-  --teleop.id=<leader-id>
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.arm.type=so101_leader \
+  --teleop.arm.port=<leader-port> \
+  --teleop.arm.id=<leader-id>
 ```
 
 Example:
@@ -131,14 +133,16 @@ lerobot-teleoperate \
   --robot.type=xlerobot \
   --robot.port=host://192.168.124.10 \
   --robot.id=xlerobot_single \
-  --teleop.type=so101_leader \
-  --teleop.port=/dev/ttyACM1 \
-  --teleop.id=7vw_leader_arm
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.arm.type=so101_leader \
+  --teleop.arm.port=/dev/ttyACM1 \
+  --teleop.arm.id=7vw_leader_arm
 ```
 
 ## 5. Record one episode
 
-During recording, `n` raises speed and does not end the episode. Right arrow ends the episode early, `r` or Left re-records, `q` quits. Set both cameras to 1280×720 at 30 fps. Use the wrist URL from `info.json`.
+Right arrow or `n` ends the episode early, Left or `r` re-records, Esc or `q` quits. Set both cameras to 1280×720 at 30 fps. Use the wrist URL from `info.json`.
 
 ```bash
 conda activate lerobot
@@ -146,9 +150,11 @@ lerobot-record \
   --robot.type=xlerobot \
   --robot.port=host://<phone-ip> \
   --robot.id=<robot-id> \
-  --teleop.type=so101_leader \
-  --teleop.port=<leader-port> \
-  --teleop.id=<leader-id> \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.arm.type=so101_leader \
+  --teleop.arm.port=<leader-port> \
+  --teleop.arm.id=<leader-id> \
   --play_sounds=false \
   --robot.cameras="{ front: {type: mjpeg, url: http://<phone-ip>:8080/cam/front/mjpeg, width: 1280, height: 720, fps: 30, warmup_s: 10}, wrist: {type: mjpeg, url: http://<phone-ip>:8080/uvc/<uvc-id>/mjpeg, width: 1280, height: 720, fps: 30, warmup_s: 10} }" \
   --dataset.repo_id=local/xlerobot_1ep \
@@ -170,9 +176,11 @@ lerobot-record \
   --robot.type=xlerobot \
   --robot.port=host://192.168.124.10 \
   --robot.id=xlerobot_single \
-  --teleop.type=so101_leader \
-  --teleop.port=/dev/ttyACM1 \
-  --teleop.id=7vw_leader_arm \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.arm.type=so101_leader \
+  --teleop.arm.port=/dev/ttyACM1 \
+  --teleop.arm.id=7vw_leader_arm \
   --play_sounds=false \
   --robot.cameras="{ front: {type: mjpeg, url: http://192.168.124.10:8080/cam/front/mjpeg, width: 1280, height: 720, fps: 30, warmup_s: 10}, wrist: {type: mjpeg, url: http://192.168.124.10:8080/uvc/2004/mjpeg, width: 1280, height: 720, fps: 30, warmup_s: 10} }" \
   --dataset.repo_id=local/xlerobot_host_1ep \

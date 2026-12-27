@@ -24,7 +24,7 @@
 
 串口如果放在电脑上、每拍都经 Wi-Fi 读一次再写一次，一拍就要等一个来回，循环会掉到 30 Hz 以下。现在读写留在手机上、紧挨着 USB。电脑只交换最新的目标和最新的状态，Wi-Fi 延迟不进舵机周期。
 
-`lerobot/` 基于官方 [LeRobot](https://github.com/huggingface/lerobot) tag **v0.6.1**（提交 `7e241bd63`），并加上了 XLeRobot、手机主机客户端和 MJPEG 相机。依赖与官方 `pyproject.toml` 相同，需要 **Python 3.12**。这个目录不带官方 Git 历史。`android/` 是手机端。
+`lerobot/` 基于官方 [LeRobot](https://github.com/huggingface/lerobot) tag **v0.7.1**（提交 `059f344`），并加上了 XLeRobot、手机主机客户端和 MJPEG 相机。依赖与官方 `pyproject.toml` 相同，需要 **Python 3.12**。这个目录不带官方 Git 历史。`android/` 是手机端。
 
 调试 APK 在 [`release/lerobot-android-debug.apk`](release/lerobot-android-debug.apk)。
 
@@ -56,16 +56,16 @@ Python 端提供了零外部依赖的客户端 `lerobot/src/lerobot/robots/so_fo
 ```bash
 conda create -n lerobot python=3.12 -y
 conda activate lerobot
-pip install -e "lerobot[feetech]"
+pip install -e "lerobot[feetech,core_scripts]"
 ```
 
-`lerobot[feetech]` 是官方给飞特 STS 舵机用的硬件扩展，其余环境和官方包一致。
+`feetech` 是官方给飞特 STS 舵机用的硬件扩展，`core_scripts` 提供键盘和数据集录制，其余环境和官方包一致。
 
 ## 2. 手机
 
 用 JDK 17 编译并安装 `android/`。手机打开 OTG，允许相机、通知和 USB 权限，然后打开后台转发服务。摄像头和串口共用一个 OTG 口时，用 USB Hub。
 
-从臂的 USB 串口插在手机上。第一路串口由手机驱动（命令端口 9101，状态端口 9102）。多出来的串口仍是从 9000 起的原始 TCP。主臂插在电脑上，不插手机。
+从臂的 USB 串口插在手机上。第一路串口由手机驱动（命令端口 9101，状态端口 9102）。多出来的串口仍是从 9000 起的原始 TCP，但 LeRobot 0.7.1 的电机总线只能打开真实串口，不能再直接连接它们。主臂插在电脑上，不插手机。
 
 手机和电脑要在同一个局域网。App 上能看到手机 IP。打开 `http://<手机IP>:8080/info.json`，用里面的摄像头地址。每路相机都必须写 `width`、`height`、`fps`。`warmup_s: 10` 是为了盖住 USB 摄像头第一次打开较慢的情况。
 
@@ -101,7 +101,7 @@ lerobot-calibrate \
 
 ## 4. 单臂遥操
 
-焦点留在这个终端。`i` / `k` 前进后退，`u` / `o` 左右转，`n` / `m` 加减速度。`<手机IP>` 用 App 上看到的地址。
+键盘和主臂由 LeRobot 自带的 `composite` 遥操作器组合。`w` / `s` 前进后退，`z` / `x` 左右转，`+` / `-` 加减速度，用 `--teleop.mapping.key_bindings` 可以改键。用手柄时安装 `gamepad` 依赖，并写 `--teleop.base.type=gamepad --teleop.base.use_gripper=false`。`<手机IP>` 用 App 上看到的地址。
 
 ```bash
 conda activate lerobot
@@ -109,9 +109,11 @@ lerobot-teleoperate \
   --robot.type=xlerobot \
   --robot.port=host://<手机IP> \
   --robot.id=<机器人标定名> \
-  --teleop.type=so101_leader \
-  --teleop.port=<主臂串口> \
-  --teleop.id=<主臂标定名>
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.arm.type=so101_leader \
+  --teleop.arm.port=<主臂串口> \
+  --teleop.arm.id=<主臂标定名>
 ```
 
 例如：
@@ -122,14 +124,16 @@ lerobot-teleoperate \
   --robot.type=xlerobot \
   --robot.port=host://192.168.124.10 \
   --robot.id=xlerobot_single \
-  --teleop.type=so101_leader \
-  --teleop.port=/dev/ttyACM1 \
-  --teleop.id=7vw_leader_arm
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.arm.type=so101_leader \
+  --teleop.arm.port=/dev/ttyACM1 \
+  --teleop.arm.id=7vw_leader_arm
 ```
 
 ## 5. 录制一集
 
-录制时 `n` 是加速，不用来结束本集。右方向键提前结束，`r` 或左方向键重录，`q` 退出。两路相机都写 1280×720、30 fps。腕部地址换成 `info.json` 里的 UVC 项。
+右方向键或 `n` 提前结束，左方向键或 `r` 重录，Esc 或 `q` 退出。两路相机都写 1280×720、30 fps。腕部地址换成 `info.json` 里的 UVC 项。
 
 ```bash
 conda activate lerobot
@@ -137,9 +141,11 @@ lerobot-record \
   --robot.type=xlerobot \
   --robot.port=host://<手机IP> \
   --robot.id=<机器人标定名> \
-  --teleop.type=so101_leader \
-  --teleop.port=<主臂串口> \
-  --teleop.id=<主臂标定名> \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.arm.type=so101_leader \
+  --teleop.arm.port=<主臂串口> \
+  --teleop.arm.id=<主臂标定名> \
   --play_sounds=false \
   --robot.cameras="{ front: {type: mjpeg, url: http://<手机IP>:8080/cam/front/mjpeg, width: 1280, height: 720, fps: 30, warmup_s: 10}, wrist: {type: mjpeg, url: http://<手机IP>:8080/uvc/<UVC设备号>/mjpeg, width: 1280, height: 720, fps: 30, warmup_s: 10} }" \
   --dataset.repo_id=local/xlerobot_1ep \
@@ -161,9 +167,11 @@ lerobot-record \
   --robot.type=xlerobot \
   --robot.port=host://192.168.124.10 \
   --robot.id=xlerobot_single \
-  --teleop.type=so101_leader \
-  --teleop.port=/dev/ttyACM1 \
-  --teleop.id=7vw_leader_arm \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.arm.type=so101_leader \
+  --teleop.arm.port=/dev/ttyACM1 \
+  --teleop.arm.id=7vw_leader_arm \
   --play_sounds=false \
   --robot.cameras="{ front: {type: mjpeg, url: http://192.168.124.10:8080/cam/front/mjpeg, width: 1280, height: 720, fps: 30, warmup_s: 10}, wrist: {type: mjpeg, url: http://192.168.124.10:8080/uvc/2004/mjpeg, width: 1280, height: 720, fps: 30, warmup_s: 10} }" \
   --dataset.repo_id=local/xlerobot_host_1ep \

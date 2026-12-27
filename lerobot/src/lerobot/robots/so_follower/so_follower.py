@@ -30,6 +30,7 @@ from lerobot.utils.decorators import check_if_already_connected, check_if_not_co
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
 from .config_so_follower import SOFollowerRobotConfig
+from .phone_host import PhoneHostBus, is_phone_host_port
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,8 @@ class SOFollower(Robot):
         self.config = config
         # choose normalization mode depending on config if available
         norm_mode_body = MotorNormMode.DEGREES if config.use_degrees else MotorNormMode.RANGE_M100_100
-        self.bus = SerialMotorsBus(
+        bus_class = PhoneHostBus if is_phone_host_port(config.port) else SerialMotorsBus
+        self.bus = bus_class(
             port=self.config.port,
             motors={
                 "shoulder_pan": Motor(1, "sts3215", norm_mode_body),

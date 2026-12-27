@@ -47,12 +47,14 @@ from lerobot.robots import (  # noqa: F401
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
+    bi_xlerobot,
     koch_follower,
     make_robot_from_config,
     omx_follower,
     openarm_follower,
     rebot_b601_follower,
     so_follower,
+    xlerobot,
 )
 from lerobot.teleoperators import (  # noqa: F401
     TeleoperatorConfig,

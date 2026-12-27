@@ -84,6 +84,7 @@ import time
 from dataclasses import asdict, dataclass
 from pprint import pformat
 
+from lerobot.cameras.mjpeg import MjpegCameraConfig  # noqa: F401
 from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
@@ -100,6 +101,7 @@ from lerobot.robots import (  # noqa: F401
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
+    bi_xlerobot,
     bi_yam_follower,
     check_control_rate,
     earthrover_mini_plus,
@@ -115,6 +117,7 @@ from lerobot.robots import (  # noqa: F401
     so_follower,
     start_episode,
     unitree_g1 as unitree_g1_robot,
+    xlerobot,
     yam_follower,
 )
 from lerobot.teleoperators import (  # noqa: F401

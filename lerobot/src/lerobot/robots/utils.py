@@ -51,6 +51,14 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         from .lekiwi import LeKiwi
 
         return LeKiwi(config)
+    elif config.type == "xlerobot":
+        from .xlerobot import XLerobot
+
+        return XLerobot(config)
+    elif config.type == "bi_xlerobot":
+        from .bi_xlerobot import BiXLerobot
+
+        return BiXLerobot(config)
     elif config.type == "hope_jr_hand":
         from .hope_jr import HopeJrHand
 

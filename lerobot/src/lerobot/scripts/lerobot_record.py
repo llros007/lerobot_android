@@ -95,6 +95,7 @@ from dataclasses import asdict, dataclass
 from pprint import pformat
 
 from lerobot.cameras import CameraConfig  # noqa: F401
+from lerobot.cameras.mjpeg import MjpegCameraConfig  # noqa: F401
 from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
@@ -121,6 +122,7 @@ from lerobot.robots import (  # noqa: F401
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
+    bi_xlerobot,
     bi_yam_follower,
     check_control_rate,
     earthrover_mini_plus,
@@ -136,6 +138,7 @@ from lerobot.robots import (  # noqa: F401
     so_follower,
     start_episode,
     unitree_g1 as unitree_g1_robot,
+    xlerobot,
     yam_follower,
 )
 from lerobot.teleoperators import (  # noqa: F401
@@ -483,35 +486,14 @@ def record(
             )
 
         with VideoEncodingManager(dataset):
-            recorded_episodes = 0
-            while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
-                episode_index = dataset.num_episodes
-                start_episode(robot)
-                log_say(f"Recording episode {episode_index}", cfg.play_sounds)
-                record_loop(
-                    robot=robot,
-                    events=events,
-                    fps=cfg.dataset.fps,
-                    teleop_action_processor=teleop_action_processor,
-                    robot_action_processor=robot_action_processor,
-                    robot_observation_processor=robot_observation_processor,
-                    teleop=teleop,
-                    dataset=dataset,
-                    control_time_s=cfg.dataset.episode_time_s,
-                    single_task=cfg.dataset.single_task,
-                    display_data=cfg.display_data,
-                    display_mode=cfg.display_mode,
-                    display_compressed_images=display_compressed_images,
-                    timer=timer,
-                )
-
-                # Execute a few seconds without recording to give time to manually reset the environment
-                # Skip reset for the last episode to be recorded
-                if not events["stop_recording"] and (
-                    (recorded_episodes < cfg.dataset.num_episodes - 1) or events["rerecord_episode"]
-                ):
-                    log_say("Reset the environment", cfg.play_sounds)
-
+            # Release the robot before the exit of this `with`, which waits for the videos: a deferred
+            # transcode would otherwise hold the last goal for minutes.
+            try:
+                recorded_episodes = 0
+                while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
+                    episode_index = dataset.num_episodes
+                    start_episode(robot)
+                    log_say(f"Recording episode {episode_index}", cfg.play_sounds)
                     record_loop(
                         robot=robot,
                         events=events,
@@ -520,31 +502,69 @@ def record(
                         robot_action_processor=robot_action_processor,
                         robot_observation_processor=robot_observation_processor,
                         teleop=teleop,
-                        control_time_s=cfg.dataset.reset_time_s,
+                        dataset=dataset,
+                        control_time_s=cfg.dataset.episode_time_s,
                         single_task=cfg.dataset.single_task,
                         display_data=cfg.display_data,
                         display_mode=cfg.display_mode,
                         display_compressed_images=display_compressed_images,
+                        timer=timer,
                     )
 
-                if events["rerecord_episode"]:
-                    log_say("Re-record episode", cfg.play_sounds)
-                    events["rerecord_episode"] = False
-                    events["exit_early"] = False
-                    dataset.clear_episode_buffer()
-                    timer.log_episode_summary("discarded episode")
-                    timer.restart()
-                    continue
+                    if events["rerecord_episode"]:
+                        log_say("Re-record episode", cfg.play_sounds)
+                        events["rerecord_episode"] = False
+                        events["exit_early"] = False
+                        dataset.clear_episode_buffer()
+                        timer.log_episode_summary("discarded episode")
+                        timer.restart()
+                        continue
 
-                dataset.save_episode()
-                recorded_episodes += 1
-                # Close the window on the episode just saved.  The digest is emitted on
-                # the next episode's first tick, so the reset phase, `save_episode` and
-                # the spoken prompts in between are excluded from the cadence instead of
-                # being charged to whichever episode they sit next to.  `restart()` then
-                # exempts that first tick, whose cameras have been idle for seconds.
-                timer.log_episode_summary(f"episode {episode_index}")
-                timer.restart()
+                    dataset.save_episode()
+                    if dataset.writer is not None:
+                        dataset.writer.start_episode_transcode()
+                    recorded_episodes += 1
+                    # Close the window on the episode just saved.  The digest is emitted on
+                    # the next episode's first tick, so the reset phase, `save_episode` and
+                    # the spoken prompts in between are excluded from the cadence instead of
+                    # being charged to whichever episode they sit next to.  `restart()` then
+                    # exempts that first tick, whose cameras have been idle for seconds.
+                    timer.log_episode_summary(f"episode {episode_index}")
+                    timer.restart()
+
+                    # Give time to manually reset the environment, except after the last episode.
+                    # JPEG episodes are transcoded meanwhile. The arm keeps following the leader until
+                    # this episode's MP4s are done, so the next episode does not share the CPU with AV1.
+                    if not events["stop_recording"] and recorded_episodes < cfg.dataset.num_episodes:
+                        log_say("Reset the environment", cfg.play_sounds)
+                        reset_started = time.perf_counter()
+                        while not events["stop_recording"]:
+                            record_loop(
+                                robot=robot,
+                                events=events,
+                                fps=cfg.dataset.fps,
+                                teleop_action_processor=teleop_action_processor,
+                                robot_action_processor=robot_action_processor,
+                                robot_observation_processor=robot_observation_processor,
+                                teleop=teleop,
+                                control_time_s=1,
+                                single_task=cfg.dataset.single_task,
+                                display_data=cfg.display_data,
+                                display_mode=cfg.display_mode,
+                                display_compressed_images=display_compressed_images,
+                            )
+                            transcoded = dataset.writer is None or dataset.writer.episode_transcode_done()
+                            if transcoded and time.perf_counter() - reset_started >= cfg.dataset.reset_time_s:
+                                break
+                        if dataset.writer is not None and not events["stop_recording"]:
+                            dataset.writer.wait_episode_transcode()
+                        events["rerecord_episode"] = False
+                        events["exit_early"] = False
+            finally:
+                if robot.is_connected:
+                    robot.disconnect()
+                if teleop is not None and teleop.is_connected:
+                    teleop.disconnect()
     finally:
         # First, and in `finally`: ^C is how most recording sessions end, and the summary
         # is most useful before the video encoding and the hub upload scroll it away.
