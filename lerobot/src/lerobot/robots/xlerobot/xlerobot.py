@@ -20,14 +20,12 @@ import logging
 import time
 from functools import cached_property
 from itertools import chain
-from typing import Any
 
 import numpy as np
 
 from lerobot.cameras import make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.motors import Motor, MotorCalibration, MotorNormMode
-from lerobot.motors.feetech import FeetechMotorsBus, OperatingMode
+from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
 from lerobot.robots.so_follower.phone_host import PhoneHostBus, is_phone_host_port
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
@@ -43,17 +41,13 @@ class XLerobot(Robot):
 
     config_class = XLerobotConfig
     name = "xlerobot"
+    arm_action_prefix = "arm_"
+    # Leader keys get their arm prefix in `send_action`, and an arm alone leaves the wheels at 0.
+    record_sent_action = True
 
     def __init__(self, config: XLerobotConfig):
         super().__init__(config)
         self.config = config
-        self.teleop_keys = config.teleop_keys
-        self.speed_levels = [
-            {"linear": 0.1, "angular": 30},
-            {"linear": 0.2, "angular": 60},
-            {"linear": 0.3, "angular": 90},
-        ]
-        self.speed_index = 0
         norm_mode_body = MotorNormMode.DEGREES if config.use_degrees else MotorNormMode.RANGE_M100_100
         motors = {
             "arm_shoulder_pan": Motor(1, "sts3215", norm_mode_body),
@@ -69,7 +63,7 @@ class XLerobot(Robot):
         if self._phone_host:
             self.bus = PhoneHostBus(self.config.port, motors, self.calibration)
         else:
-            self.bus = FeetechMotorsBus(
+            self.bus = SerialMotorsBus(
                 port=self.config.port,
                 motors=motors,
                 calibration=self.calibration,
@@ -98,8 +92,7 @@ class XLerobot(Robot):
     @property
     def _cameras_ft(self) -> dict[str, tuple]:
         return {
-            cam: (self.config.cameras[cam].height, self.config.cameras[cam].width, 3)
-            for cam in self.cameras
+            cam: (self.config.cameras[cam].height, self.config.cameras[cam].width, 3) for cam in self.cameras
         }
 
     @cached_property
@@ -140,45 +133,24 @@ class XLerobot(Robot):
         return self.bus.is_calibrated
 
     def calibrate(self) -> None:
-        if self.calibration:
-            user_input = input(
-                f"Press ENTER to use provided calibration file associated with the id {self.id}, "
-                "or type 'c' and press ENTER to run calibration: "
-            )
-            if user_input.strip().lower() != "c":
-                logger.info(f"Writing calibration file associated with the id {self.id} to the motors")
-                self.bus.write_calibration(self.calibration)
-                return
+        if self._keep_calibration_file(self.bus):
+            return
 
-        logger.info(f"\nRunning calibration of {self}")
-        self.bus.disable_torque(self.arm_motors)
-        for name in self.arm_motors:
-            self.bus.write("Operating_Mode", name, OperatingMode.POSITION.value)
-
-        input("Move arm to the middle of its range of motion and press ENTER....")
-        homing_offsets = self.bus.set_half_turn_homings(self.arm_motors)
-        homing_offsets.update(dict.fromkeys(self.base_motors, 0))
-
-        full_turn = [m for m in self.arm_motors if "wrist_roll" in m] + self.base_motors
-        unknown = [m for m in self.arm_motors if m not in full_turn]
-        print(
-            f"Move all arm joints except '{full_turn}' through their ranges.\n"
-            "Recording positions. Press ENTER to stop..."
+        arm_calibration = self.bus.record_calibration(
+            "position", full_turn_motors=["arm_wrist_roll"], motors=self.arm_motors
         )
-        range_mins, range_maxes = self.bus.record_ranges_of_motion(unknown)
-        for name in full_turn:
-            range_mins[name] = 0
-            range_maxes[name] = 4095
-
-        self.calibration = {}
-        for name, motor in self.bus.motors.items():
-            self.calibration[name] = MotorCalibration(
-                id=motor.id,
+        # The wheels turn endlessly: no homing, the whole encoder.
+        wheels_calibration = {
+            name: MotorCalibration(
+                id=self.bus.motors[name].id,
                 drive_mode=0,
-                homing_offset=homing_offsets[name],
-                range_min=range_mins[name],
-                range_max=range_maxes[name],
+                homing_offset=0,
+                range_min=0,
+                range_max=self.bus.resolution(self.bus.motors[name].model) - 1,
             )
+            for name in self.base_motors
+        }
+        self.calibration = arm_calibration | wheels_calibration
         self.bus.write_calibration(self.calibration)
         self._save_calibration()
         print("Calibration saved to", self.calibration_fpath)
@@ -187,7 +159,7 @@ class XLerobot(Robot):
         self.bus.disable_torque()
         self.bus.configure_motors()
         for name in self.arm_motors:
-            self.bus.write("Operating_Mode", name, OperatingMode.POSITION.value)
+            self.bus.set_operating_mode("position", name)
             self.bus.write("P_Coefficient", name, 16)
             self.bus.write("I_Coefficient", name, 0)
             self.bus.write("D_Coefficient", name, 32)
@@ -196,7 +168,7 @@ class XLerobot(Robot):
                 self.bus.write("Protection_Current", name, 250)
                 self.bus.write("Overload_Torque", name, 25)
         for name in self.base_motors:
-            self.bus.write("Operating_Mode", name, OperatingMode.VELOCITY.value)
+            self.bus.set_operating_mode("velocity", name)
         self.bus.enable_torque()
 
     def setup_motors(self) -> None:
@@ -260,24 +232,6 @@ class XLerobot(Robot):
         theta_vel = ((right - left) / wheelbase) * (180.0 / np.pi)
         return {"x.vel": float(x_vel), "theta.vel": float(theta_vel)}
 
-    def _from_keyboard_to_base_action(self, pressed_keys: np.ndarray | set | list) -> dict[str, float]:
-        if self.teleop_keys["speed_up"] in pressed_keys:
-            self.speed_index = min(self.speed_index + 1, 2)
-        if self.teleop_keys["speed_down"] in pressed_keys:
-            self.speed_index = max(self.speed_index - 1, 0)
-        speed = self.speed_levels[self.speed_index]
-        x_cmd = 0.0
-        theta_cmd = 0.0
-        if self.teleop_keys["forward"] in pressed_keys:
-            x_cmd += speed["linear"]
-        if self.teleop_keys["backward"] in pressed_keys:
-            x_cmd -= speed["linear"]
-        if self.teleop_keys["rotate_left"] in pressed_keys:
-            theta_cmd += speed["angular"]
-        if self.teleop_keys["rotate_right"] in pressed_keys:
-            theta_cmd -= speed["angular"]
-        return {"x.vel": x_cmd, "theta.vel": theta_cmd}
-
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
         start = time.perf_counter()
@@ -336,7 +290,8 @@ class XLerobot(Robot):
         if base_wheel_goal_vel != self._wheel_cmd:
             self.bus.sync_write("Goal_Velocity", base_wheel_goal_vel)
             self._wheel_cmd = dict(base_wheel_goal_vel)
-        return {**arm_goal_pos, "x.vel": x_vel, "theta.vel": theta_vel}
+        # Two wheels cannot move sideways, and LeRobot's keyboard and gamepad record a `y.vel`.
+        return {**arm_goal_pos, "x.vel": x_vel, "y.vel": 0.0, "theta.vel": theta_vel}
 
     @staticmethod
     def _prefix_arm_action(action: RobotAction) -> RobotAction:

@@ -18,7 +18,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="LeNeo 设备桥"
+            android:text="@string/app_title"
             android:textColor="@color/text"
             android:textSize="24sp"
             android:textStyle="bold" />
@@ -27,7 +27,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="把手机摄像头、USB 摄像头、USB 串口转发到局域网，供 Termux / ROS2 / LeRobot 使用。"
+            android:text="@string/app_subtitle"
             android:textColor="@color/muted"
             android:textSize="13sp" />
 
@@ -44,15 +44,17 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="后台转发服务"
+                android:text="@string/service_toggle_title"
                 android:textColor="@color/text"
                 android:textSize="16sp"
                 android:textStyle="bold" />
 
+            <!-- Shows whether the service runs. Restored after a rotation, an old "off" would stop it. -->
             <com.google.android.material.materialswitch.MaterialSwitch
                 android:id="@+id/switchService"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content" />
+                android:layout_height="wrap_content"
+                android:saveEnabled="false" />
         </LinearLayout>
 
         <TextView
@@ -63,7 +65,7 @@
             android:background="@color/card"
             android:fontFamily="monospace"
             android:padding="16dp"
-            android:text="服务未启动"
+            android:text="@string/service_status_stopped"
             android:textColor="@color/accent"
             android:textIsSelectable="true"
             android:textSize="13sp" />
@@ -72,7 +74,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:text="内置摄像头"
+            android:text="@string/section_builtin_cameras"
             android:textColor="@color/text"
             android:textStyle="bold" />
 
@@ -80,7 +82,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="开关只表示允许被 Ubuntu 打开。服务启动和插入设备时只做识别，不会立刻开摄像头。"
+            android:text="@string/section_builtin_cameras_desc"
             android:textColor="@color/muted"
             android:textSize="13sp" />
 
@@ -102,7 +104,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="后置摄像头"
+                    android:text="@string/camera_back"
                     android:textColor="@color/text"
                     android:textSize="16sp"
                     android:textStyle="bold" />
@@ -141,7 +143,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="前置摄像头"
+                    android:text="@string/camera_front"
                     android:textColor="@color/text"
                     android:textSize="16sp"
                     android:textStyle="bold" />
@@ -173,7 +175,30 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:text="USB 摄像头 (UVC)"
+            android:text="@string/section_features"
+            android:textColor="@color/text"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/section_features_desc"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
+
+        <LinearLayout
+            android:id="@+id/listFeatures"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="vertical" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="@string/section_uvc"
             android:textColor="@color/text"
             android:textStyle="bold" />
 
@@ -188,7 +213,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:text="USB 串口"
+            android:text="@string/section_serial"
             android:textColor="@color/text"
             android:textStyle="bold" />
 
@@ -202,7 +227,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="波特率"
+                android:text="@string/label_baud"
                 android:textColor="@color/muted" />
 
             <Spinner
@@ -225,7 +250,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="刷新设备 / 申请 USB 权限" />
+            android:text="@string/btn_refresh" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnBattery"
@@ -233,18 +258,27 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="忽略电池优化（建议）" />
+            android:text="@string/btn_battery" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:layout_marginBottom="24dp"
-            android:text="Termux 同一台手机可直接访问 http://127.0.0.1:8080 。电脑或 ROS2 请用上方 WLAN IP。串口按芯片 serial 区分，TCP 端口可在 9000–9010 选择。"
+            android:text="@string/footer_note"
             android:textColor="@color/muted"
             android:textSize="12sp" />
     </LinearLayout>
 </ScrollView>
+
+    <View
+        android:id="@+id/blackoutView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone" />
 
     <com.leneo.ipdevices.ui.RobotEyesView
         android:id="@+id/robotEyes"

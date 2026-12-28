@@ -11,14 +11,18 @@ import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import com.leneo.ipdevices.R
 import com.leneo.ipdevices.model.CameraInfo
 import com.leneo.ipdevices.net.FrameHub
 import com.leneo.ipdevices.util.JpegEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class BuiltinCameraManager(
     private val context: Context,
@@ -34,9 +38,84 @@ class BuiltinCameraManager(
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val sessions = ConcurrentHashMap<String, OpenedCamera>()
     private val errors = ConcurrentHashMap<String, String>()
+    private val torchFlags = ConcurrentHashMap<String, Boolean>()
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
-    private var jpegQuality = 70
+
+    @Volatile var targetWidth = 1280
+        private set
+    @Volatile var targetHeight = 720
+        private set
+    @Volatile var targetFps = 30
+        private set
+    @Volatile var jpegQuality = 70
+        private set
+    @Volatile var streamFormat = "jpeg"
+        private set
+    @Volatile var aeLock = false
+        private set
+    @Volatile var exposureComp = 0
+        private set
+
+    fun configure(
+        width: Int? = null,
+        height: Int? = null,
+        fps: Int? = null,
+        quality: Int? = null,
+        format: String? = null,
+        aeLock: Boolean? = null,
+        exposureComp: Int? = null,
+        reopenIfNeeded: Boolean = true,
+    ) {
+        var needsReopen = false
+        width?.coerceIn(160, 4096)?.let {
+            if (it != targetWidth) { targetWidth = it; needsReopen = true }
+        }
+        height?.coerceIn(120, 3072)?.let {
+            if (it != targetHeight) { targetHeight = it; needsReopen = true }
+        }
+        fps?.coerceIn(1, 60)?.let {
+            if (it != targetFps) { targetFps = it; needsReopen = true }
+        }
+        quality?.coerceIn(20, 100)?.let { jpegQuality = it }
+        format?.lowercase()?.takeIf { it == "jpeg" || it == "yuv" }?.let {
+            if (it != streamFormat) { streamFormat = it; needsReopen = true }
+        }
+        aeLock?.let { this.aeLock = it }
+        exposureComp?.let { this.exposureComp = it }
+
+        val activeIds = sessions.keys.toList()
+        if (reopenIfNeeded && needsReopen && activeIds.isNotEmpty()) {
+            start()
+            val h = handler
+            val reopenIds = activeIds.filter { id ->
+                val facing = sessions[id]?.facing ?: ""
+                wanted(id, facing)
+            }
+            if (h != null) {
+                h.post {
+                    activeIds.forEach { id -> close(id) }
+                    if (reopenIds.isNotEmpty()) {
+                        h.postDelayed({
+                            reopenIds.forEach { id ->
+                                if (!sessions.containsKey(id)) open(id)
+                            }
+                        }, 150L)
+                    }
+                }
+            } else {
+                activeIds.forEach { id -> close(id) }
+                reopenIds.forEach { id -> open(id) }
+            }
+        } else {
+            activeIds.forEach { id -> updateRepeatingRequest(id) }
+        }
+    }
+
+    fun setTorch(cameraId: String, on: Boolean) {
+        torchFlags[cameraId] = on
+        updateRepeatingRequest(cameraId)
+    }
 
     fun start() {
         if (thread != null) return
@@ -87,7 +166,7 @@ class BuiltinCameraManager(
     }
 
     @SuppressLint("MissingPermission")
-    fun open(cameraId: String, targetWidth: Int = 1280, targetHeight: Int = 720) {
+    fun open(cameraId: String, targetWidth: Int = this.targetWidth, targetHeight: Int = this.targetHeight) {
         start()
         if (sessions.containsKey(cameraId)) return
         val h = handler ?: return
@@ -121,7 +200,27 @@ class BuiltinCameraManager(
 
     fun close(cameraId: String) {
         val facing = listDevices().firstOrNull { it.cameraId == cameraId }?.facing
-        sessions.remove(cameraId)?.release()
+        val opened = sessions.remove(cameraId)
+        if (opened != null) {
+            val h = handler
+            if (h == null || Looper.myLooper() == h.looper) {
+                opened.release()
+            } else {
+                val latch = CountDownLatch(1)
+                val posted = h.post {
+                    try {
+                        opened.release()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                if (posted) {
+                    runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+                } else {
+                    opened.release()
+                }
+            }
+        }
         hub.remove("cam/$cameraId")
         if (facing == "front" || facing == "back") hub.remove("cam/$facing")
         onChanged()
@@ -129,45 +228,87 @@ class BuiltinCameraManager(
 
     fun isOpen(cameraId: String) = sessions.containsKey(cameraId)
 
+    private fun buildCaptureRequest(
+        camera: CameraDevice,
+        chars: CameraCharacteristics,
+        surface: Surface,
+    ): CaptureRequest {
+        return camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(surface)
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            set(CaptureRequest.CONTROL_AE_LOCK, aeLock)
+            val compRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            if (compRange != null && exposureComp != 0) {
+                set(
+                    CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                    exposureComp.coerceIn(compRange.lower, compRange.upper),
+                )
+            }
+            if (chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) {
+                val flash = if (torchFlags[camera.id] == true) {
+                    CaptureRequest.FLASH_MODE_TORCH
+                } else {
+                    CaptureRequest.FLASH_MODE_OFF
+                }
+                set(CaptureRequest.FLASH_MODE, flash)
+            }
+            chooseFps(chars, targetFps)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            set(CaptureRequest.JPEG_QUALITY, jpegQuality.toByte())
+        }.build()
+    }
+
+    private fun updateRepeatingRequest(cameraId: String) {
+        val opened = sessions[cameraId] ?: return
+        val h = handler ?: return
+        h.post {
+            runCatching {
+                val chars = cameraManager.getCameraCharacteristics(cameraId)
+                val req = buildCaptureRequest(opened.device, chars, opened.reader.surface)
+                opened.updateRequest(req, h)
+            }.onFailure { e ->
+                Log.w(TAG, "updateRepeatingRequest $cameraId", e)
+            }
+        }
+    }
+
     private fun startSession(camera: CameraDevice, targetWidth: Int, targetHeight: Int) {
         val chars = cameraManager.getCameraCharacteristics(camera.id)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: throw IllegalStateException("no stream map")
-        // Hardware JPEG from this phone's front ISP is grayscale (sensor itself is
-        // Bayer). Take YUV and compress. USB cameras do not use this path.
-        val jpegSizes = map.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
-        if (jpegSizes.isEmpty()) {
-            errors[camera.id] = "no hardware JPEG; refusing software encode"
+        val useYuv = streamFormat == "yuv"
+        val imageFormat = if (useYuv) ImageFormat.YUV_420_888 else ImageFormat.JPEG
+        val sizes = map.getOutputSizes(imageFormat) ?: emptyArray()
+        if (sizes.isEmpty()) {
+            errors[camera.id] = "no ${formatName(imageFormat)} output sizes"
             camera.close()
             onChanged()
             return
         }
-        val size = chooseSize(jpegSizes, targetWidth, targetHeight)
+        val size = chooseSize(sizes, targetWidth, targetHeight)
         val facing = facingName(chars.get(CameraCharacteristics.LENS_FACING))
-        Log.i(TAG, "open ${camera.id} $facing ${size.width}x${size.height} JPEG passthrough")
-        val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 3)
+        Log.i(TAG, "open ${camera.id} $facing ${size.width}x${size.height} ${formatName(imageFormat)}")
+        val reader = ImageReader.newInstance(size.width, size.height, imageFormat, 3)
         reader.setOnImageAvailableListener({ r ->
-            val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
                 if (!wanted(camera.id, facing)) return@setOnImageAvailableListener
-                val jpeg = JpegEncoder.imageToJpeg(image, jpegQuality) ?: return@setOnImageAvailableListener
+                val jpeg = try {
+                    JpegEncoder.imageToJpeg(image, jpegQuality)
+                } catch (_: IllegalStateException) {
+                    null
+                } ?: return@setOnImageAvailableListener
                 hub.publish("cam/${camera.id}", jpeg)
                 if (facing == "back" || facing == "front") hub.publish("cam/$facing", jpeg)
             } finally {
-                image.close()
+                runCatching { image.close() }
             }
         }, handler)
 
         val surface: Surface = reader.surface
         camera.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
-                val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                    addTarget(surface)
-                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    chooseFps(chars)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-                    set(CaptureRequest.JPEG_QUALITY, jpegQuality.toByte())
-                }.build()
+                val req = buildCaptureRequest(camera, chars, surface)
                 val opened = OpenedCamera(camera, session, reader, req, facing)
                 sessions[camera.id] = opened
                 opened.startRepeating(handler)
@@ -199,10 +340,10 @@ class BuiltinCameraManager(
     }
 
     private fun facingLabel(facing: String, cameraId: String): String = when (facing) {
-        "back" -> "后置摄像头"
-        "front" -> "前置摄像头"
-        "external" -> "外接摄像头 $cameraId"
-        else -> "内置摄像头 $cameraId"
+        "back" -> context.getString(R.string.camera_back)
+        "front" -> context.getString(R.string.camera_front)
+        "external" -> context.getString(R.string.camera_external, cameraId)
+        else -> context.getString(R.string.camera_builtin_generic, cameraId)
     }
 
     private fun facingName(facing: Int?): String = when (facing) {
@@ -225,10 +366,11 @@ class BuiltinCameraManager(
         return sizes.minBy { kotlin.math.abs(it.width * it.height - tw * th) }
     }
 
-    private fun chooseFps(chars: CameraCharacteristics): Range<Int>? {
+    private fun chooseFps(chars: CameraCharacteristics, preferredFps: Int = 30): Range<Int>? {
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?: return null
-        return ranges.firstOrNull { it.lower == 30 && it.upper == 30 }
+        return ranges.firstOrNull { it.lower == preferredFps && it.upper == preferredFps }
+            ?: ranges.filter { it.upper >= preferredFps }.minByOrNull { (it.upper - preferredFps) + (it.upper - it.lower) }
             ?: ranges.filter { it.upper >= 24 }.minByOrNull { it.upper - it.lower }
             ?: ranges.maxByOrNull { it.upper }
     }
@@ -237,7 +379,7 @@ class BuiltinCameraManager(
         val device: CameraDevice,
         val session: CameraCaptureSession,
         val reader: ImageReader,
-        val request: CaptureRequest,
+        @Volatile var request: CaptureRequest,
         val facing: String,
     ) {
         @Volatile
@@ -250,6 +392,13 @@ class BuiltinCameraManager(
                 repeating = true
             } catch (e: Exception) {
                 Log.w(TAG, "startRepeating ${device.id}", e)
+            }
+        }
+
+        fun updateRequest(newRequest: CaptureRequest, handler: Handler?) {
+            request = newRequest
+            if (repeating) {
+                session.setRepeatingRequest(newRequest, null, handler)
             }
         }
 

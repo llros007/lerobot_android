@@ -25,8 +25,8 @@ import numpy as np
 
 from lerobot.cameras import make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.motors import Motor, MotorCalibration, MotorNormMode
-from lerobot.motors.feetech import FeetechMotorsBus, OperatingMode
+from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
+from lerobot.robots.so_follower.phone_host import is_phone_host_port
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..robot import Robot
@@ -41,31 +41,24 @@ class BiXLerobot(Robot):
 
     config_class = BiXLerobotConfig
     name = "bi_xlerobot"
+    # Leader keys get their arm prefix in `send_action`, and an arm alone leaves the wheels at 0.
+    record_sent_action = True
 
     def __init__(self, config: BiXLerobotConfig):
         super().__init__(config)
         self.config = config
-        self.teleop_keys = config.teleop_keys
-        self.speed_levels = [
-            {"linear": 0.1, "angular": 30},
-            {"linear": 0.2, "angular": 60},
-            {"linear": 0.3, "angular": 90},
-        ]
-        self.speed_index = 0
         norm = MotorNormMode.DEGREES if config.use_degrees else MotorNormMode.RANGE_M100_100
 
         cal1 = {
-            k: v
-            for k, v in self.calibration.items()
-            if k.startswith(("left_arm", "head_"))
+            k: v for k, v in self.calibration.items() if k.startswith(("left_arm", "head_"))
         } or self.calibration
         cal2 = {
-            k: v
-            for k, v in self.calibration.items()
-            if k.startswith(("right_arm", "base_"))
+            k: v for k, v in self.calibration.items() if k.startswith(("right_arm", "base_"))
         } or self.calibration
 
-        self.bus1 = FeetechMotorsBus(
+        if is_phone_host_port(config.port1) or is_phone_host_port(config.port2):
+            raise ValueError("The phone drives one servo bus, and bi_xlerobot has two: use serial ports.")
+        self.bus1 = SerialMotorsBus(
             port=config.port1,
             motors={
                 "left_arm_shoulder_pan": Motor(1, "sts3215", norm),
@@ -79,7 +72,7 @@ class BiXLerobot(Robot):
             },
             calibration=cal1,
         )
-        self.bus2 = FeetechMotorsBus(
+        self.bus2 = SerialMotorsBus(
             port=config.port2,
             motors={
                 "right_arm_shoulder_pan": Motor(1, "sts3215", norm),
@@ -112,8 +105,7 @@ class BiXLerobot(Robot):
     @property
     def _cameras_ft(self) -> dict[str, tuple]:
         return {
-            cam: (self.config.cameras[cam].height, self.config.cameras[cam].width, 3)
-            for cam in self.cameras
+            cam: (self.config.cameras[cam].height, self.config.cameras[cam].width, 3) for cam in self.cameras
         }
 
     @cached_property
@@ -160,15 +152,22 @@ class BiXLerobot(Robot):
                 "or type 'c' and press ENTER to run calibration: "
             )
             if user_input.strip().lower() != "c":
-                self.bus1.write_calibration({k: v for k, v in self.calibration.items() if k in self.bus1.motors})
-                self.bus2.write_calibration({k: v for k, v in self.calibration.items() if k in self.bus2.motors})
+                # The motors store it only with the torque off.
+                self.bus1.disable_torque()
+                self.bus2.disable_torque()
+                self.bus1.write_calibration(
+                    {k: v for k, v in self.calibration.items() if k in self.bus1.motors}
+                )
+                self.bus2.write_calibration(
+                    {k: v for k, v in self.calibration.items() if k in self.bus2.motors}
+                )
                 return
 
         logger.info(f"\nRunning calibration of {self}")
         left = self.left_arm_motors + self.head_motors
         self.bus1.disable_torque()
         for name in left:
-            self.bus1.write("Operating_Mode", name, OperatingMode.POSITION.value)
+            self.bus1.set_operating_mode("position", name)
         input("Move left arm and head to mid-range and press ENTER....")
         homing1 = self.bus1.set_half_turn_homings(left)
         print("Sweep left arm + head (except wrist_roll). Press ENTER to stop...")
@@ -192,7 +191,7 @@ class BiXLerobot(Robot):
 
         self.bus2.disable_torque(self.right_arm_motors)
         for name in self.right_arm_motors:
-            self.bus2.write("Operating_Mode", name, OperatingMode.POSITION.value)
+            self.bus2.set_operating_mode("position", name)
         input("Move right arm to mid-range and press ENTER....")
         homing2 = self.bus2.set_half_turn_homings(self.right_arm_motors)
         homing2.update(dict.fromkeys(self.base_motors, 0))
@@ -228,7 +227,7 @@ class BiXLerobot(Robot):
             (self.bus2, self.right_arm_motors),
         ):
             for name in names:
-                bus.write("Operating_Mode", name, OperatingMode.POSITION.value)
+                bus.set_operating_mode("position", name)
                 bus.write("P_Coefficient", name, 16)
                 bus.write("I_Coefficient", name, 0)
                 bus.write("D_Coefficient", name, 32)
@@ -237,7 +236,7 @@ class BiXLerobot(Robot):
                     bus.write("Protection_Current", name, 250)
                     bus.write("Overload_Torque", name, 25)
         for name in self.base_motors:
-            self.bus2.write("Operating_Mode", name, OperatingMode.VELOCITY.value)
+            self.bus2.set_operating_mode("velocity", name)
         self.bus1.enable_torque()
         self.bus2.enable_torque()
 
@@ -286,24 +285,6 @@ class BiXLerobot(Robot):
             "x.vel": float((left + right) / 2),
             "theta.vel": float(((right - left) / L) * (180.0 / np.pi)),
         }
-
-    def _from_keyboard_to_base_action(self, pressed_keys) -> dict[str, float]:
-        if self.teleop_keys["speed_up"] in pressed_keys:
-            self.speed_index = min(self.speed_index + 1, 2)
-        if self.teleop_keys["speed_down"] in pressed_keys:
-            self.speed_index = max(self.speed_index - 1, 0)
-        speed = self.speed_levels[self.speed_index]
-        x_cmd = 0.0
-        theta_cmd = 0.0
-        if self.teleop_keys["forward"] in pressed_keys:
-            x_cmd += speed["linear"]
-        if self.teleop_keys["backward"] in pressed_keys:
-            x_cmd -= speed["linear"]
-        if self.teleop_keys["rotate_left"] in pressed_keys:
-            theta_cmd += speed["angular"]
-        if self.teleop_keys["rotate_right"] in pressed_keys:
-            theta_cmd -= speed["angular"]
-        return {"x.vel": x_cmd, "theta.vel": theta_cmd}
 
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
@@ -371,6 +352,8 @@ class BiXLerobot(Robot):
 
         sent = {f"{k}.pos": v for k, v in {**left_goal, **right_goal}.items()}
         sent["x.vel"] = x_vel
+        # Two wheels cannot move sideways, and LeRobot's keyboard and gamepad record a `y.vel`.
+        sent["y.vel"] = 0.0
         sent["theta.vel"] = theta_vel
         return sent
 

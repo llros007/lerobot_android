@@ -23,11 +23,27 @@ data class SerialInfo(
     val error: String? = null,
 )
 
+data class FeatureStatus(
+    val uvcEnabled: Boolean = true,
+    val serialEnabled: Boolean = true,
+    val sensorsEnabled: Boolean = true,
+    val audioEnabled: Boolean = true,
+    val controlsEnabled: Boolean = true,
+    val locationEnabled: Boolean = false,
+    val startOnBoot: Boolean = false,
+    val sensorCount: Int = 0,
+    val sensorListening: Boolean = false,
+    val sensorRateHz: Int = 50,
+    val torchOn: Boolean = false,
+    val displayMode: String = "auto",
+)
+
 data class BridgeSnapshot(
     val running: Boolean,
     val httpPort: Int,
     val ips: List<String>,
     val cameras: List<CameraInfo>,
     val serial: List<SerialInfo>,
+    val features: FeatureStatus = FeatureStatus(),
     val message: String = "",
 )

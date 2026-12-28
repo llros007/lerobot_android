@@ -42,6 +42,10 @@ android {
         viewBinding = true
         buildConfig = true
     }
+    testOptions {
+        // android.util.Log in the HTTP server.
+        unitTests.isReturnDefaultValues = true
+    }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -73,4 +77,7 @@ dependencies {
 
     // USB-UART / CDC / FTDI / CH340 / CP210x
     implementation("com.github.mik3y:usb-serial-for-android:3.11.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

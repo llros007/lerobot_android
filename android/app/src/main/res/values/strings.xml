@@ -1,6 +1,81 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">设备桥</string>
-    <string name="service_running">设备桥正在运行</string>
-    <string name="service_channel">设备桥服务</string>
+    <string name="app_name">Device Bridge</string>
+    <string name="app_title">LeNeo Device Bridge</string>
+    <string name="app_subtitle">Bridge phone cameras, sensors, audio, USB UVC cameras, and USB serial over LAN/USB for Termux / ROS2 / LeRobot.</string>
+    <string name="app_subtitle_land">Cameras, sensors, audio, and USB serial bridged over LAN/USB.</string>
+    <string name="service_running">Device Bridge is running</string>
+    <string name="service_channel">Device Bridge Service</string>
+    <string name="service_toggle_title">Background Bridge Service</string>
+    <string name="service_status_running">Service running</string>
+    <string name="service_status_started">Service started</string>
+    <string name="service_status_stopped">Service stopped</string>
+    <string name="service_start_failed">Failed to start service: %1$s</string>
+    <string name="status_local_stopped">Service stopped\nLocal IP: %1$s\nOnce started, Termux can connect via http://127.0.0.1:8080</string>
+    <string name="status_console">Dashboard: %1$s</string>
+    <string name="status_streams">Streams: /cam/back/mjpeg  /cam/front/mjpeg  /uvc/mjpeg</string>
+    <string name="status_error">Error: %1$s</string>
+
+    <string name="section_builtin_cameras">Built-in Cameras</string>
+    <string name="section_builtin_cameras_desc">Switches allow remote clients to open each camera on demand without holding hardware open at idle.</string>
+    <string name="section_builtin_cameras_desc_land">Switches allow remote clients to open cameras on demand.</string>
+    <string name="camera_back">Back Camera</string>
+    <string name="camera_front">Front Camera</string>
+    <string name="camera_external">External Camera %1$s</string>
+    <string name="camera_builtin_generic">Built-in Camera %1$s</string>
+    <string name="camera_back_not_found">Back camera not detected</string>
+    <string name="camera_front_not_found">Front camera not detected</string>
+    <string name="camera_path_disabled">%1$s  · Disabled</string>
+    <string name="camera_path_streaming">%1$s  · Streaming</string>
+    <string name="camera_path_on_demand">%1$s  · On demand</string>
+    <string name="state_streaming">Streaming</string>
+    <string name="state_on_demand">On demand</string>
+    <string name="state_opened">Open</string>
+    <string name="state_closed">Idle</string>
+    <string name="state_waiting">Waiting</string>
+    <string name="state_enabled">Enabled</string>
+    <string name="state_disabled">Disabled</string>
+
+    <string name="section_features">Feature Modules</string>
+    <string name="section_features_desc">Enable sensors, audio, hardware controls, UVC cameras, or USB serial on demand, or toggle remotely via /config.</string>
+    <string name="feature_sensors_title">Sensors (%1$d)</string>
+    <string name="feature_sensors_sub_active">/sensors · /sensors/stream · Sampling</string>
+    <string name="feature_sensors_sub_idle">/sensors · /sensors/stream · On demand</string>
+    <string name="feature_audio_title">Audio</string>
+    <string name="feature_audio_sub">/audio/mic.wav · /audio/play · /audio/tts</string>
+    <string name="feature_controls_title">Hardware Controls</string>
+    <string name="feature_controls_sub">/torch · /vibrate · /display · /eyes</string>
+    <string name="feature_location_title">GNSS Location</string>
+    <string name="feature_location_sub">Attach GPS / network location to /sensors on demand</string>
+    <string name="feature_uvc_title">USB Camera (UVC)</string>
+    <string name="feature_uvc_sub">External USB camera streaming (disable if unused)</string>
+    <string name="feature_serial_title">USB Serial</string>
+    <string name="feature_serial_sub">USB-UART to TCP bridge (disable if unused)</string>
+    <string name="feature_boot_title">Start on Boot</string>
+    <string name="feature_boot_sub">Automatically start the bridge service after reboot</string>
+
+    <string name="section_uvc">USB Camera (UVC)</string>
+    <string name="section_serial">USB Serial</string>
+    <string name="label_baud">Baud Rate</string>
+    <string name="label_tcp_port">TCP Port</string>
+    <string name="hint_not_detected">Not detected</string>
+    <string name="hint_module_disabled">Disabled (enable in Feature Modules above)</string>
+    <string name="hint_no_serial">No USB serial device detected. Plug in CH340 / CP2102 / FTDI / CDC and tap Refresh.</string>
+    <string name="serial_reading">Reading (USB permission required)</string>
+    <string name="serial_waiting">Detected, waiting for client</string>
+
+    <string name="btn_refresh">Refresh Devices / Request USB Permission</string>
+    <string name="btn_battery">Ignore Battery Optimizations (Recommended)</string>
+    <string name="footer_note">Use http://127.0.0.1:8080 from Termux on this phone, or the IP above from a PC / ROS2 / LeRobot host. Serial ports map to TCP 9000–9010.</string>
+    <string name="footer_note_land">Use http://127.0.0.1:8080 on-device, or the IP on the left from a host PC. Serial TCP ports use 9000–9010.</string>
+
+    <string name="err_usb_permission_denied">USB permission denied</string>
+    <string name="err_tcp_port_in_use">TCP %1$d is already used by another serial port</string>
+
+    <string name="html_lang">en</string>
+    <string name="html_status_label">Status: %1$s</string>
+    <string name="html_cameras">Cameras</string>
+    <string name="html_sensors">Sensors (%1$d)</string>
+    <string name="html_audio_controls">Audio &amp; Hardware Controls</string>
+    <string name="html_serial">USB Serial</string>
 </resources>

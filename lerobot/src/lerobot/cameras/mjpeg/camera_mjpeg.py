@@ -129,9 +129,7 @@ class MjpegCamera(Camera):
             # Phone UVC opens on the first viewer and can take several seconds
             # before the HTTP headers and the first JPEG arrive.
             sock.settimeout(15)
-            request = (
-                f"GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-            ).encode()
+            request = (f"GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n").encode()
             sock.sendall(request)
             buf = bytearray()
             while b"\r\n\r\n" not in buf:

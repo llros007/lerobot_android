@@ -9,9 +9,12 @@ import java.net.NetworkInterface
 
 object NetworkUtils {
     fun ipv4Addresses(context: Context): List<String> {
-        val fromCm = ipv4FromConnectivityManager(context)
-        if (fromCm.isNotEmpty()) return fromCm
-        return ipv4FromInterfaces()
+        // Put ConnectivityManager networks (Wi-Fi/LAN) first, then append any
+        // extra UP non-loopback interfaces such as USB Ethernet (usb0 / rndis0).
+        val merged = linkedSetOf<String>()
+        merged += ipv4FromConnectivityManager(context)
+        merged += ipv4FromInterfaces()
+        return merged.toList()
     }
 
     private fun ipv4FromConnectivityManager(context: Context): List<String> {

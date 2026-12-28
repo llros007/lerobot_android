@@ -21,7 +21,7 @@ def run_command(cmd, module, args):
 
 
 def lerobot_train(args):
-    return run_command(cmd="lerobot-train", module="lerobot_train", args=args)
+    return run_command(cmd="lerobot-train", module="lerobot_train", args=[*args, "--trackio.enable=false"])
 
 
 def resolve_model_id_for_peft_training(policy_type):
@@ -58,7 +58,7 @@ def test_peft_training_push_to_hub_works(policy_type, tmp_path):
                 "--policy.repo_id=foo/bar",
                 "--policy.input_features=null",
                 "--policy.output_features=null",
-                "--peft.method=LORA",
+                "--peft.method_type=LORA",
                 "--dataset.repo_id=lerobot/pusht",
                 "--dataset.episodes=[0, 1]",
                 "--steps=1",
@@ -84,7 +84,7 @@ def test_peft_training_works(policy_type, tmp_path):
             "--policy.push_to_hub=false",
             "--policy.input_features=null",
             "--policy.output_features=null",
-            "--peft.method=LORA",
+            "--peft.method_type=LORA",
             "--dataset.repo_id=lerobot/pusht",
             "--dataset.episodes=[0, 1]",
             "--steps=1",
@@ -144,7 +144,7 @@ def test_peft_training_params_are_fewer(policy_type, tmp_path):
                 "--policy.push_to_hub=false",
                 "--policy.input_features=null",
                 "--policy.output_features=null",
-                "--peft.method=LORA",
+                "--peft.method_type=LORA",
                 "--dataset.repo_id=lerobot/pusht",
                 "--dataset.episodes=[0, 1]",
                 "--steps=1",

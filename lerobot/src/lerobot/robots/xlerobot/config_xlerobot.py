@@ -41,15 +41,3 @@ class XLerobotConfig(RobotConfig):
     # Opposite-mounted motors: forward needs opposite Goal_Velocity signs.
     left_wheel_sign: int = -1
     right_wheel_sign: int = 1
-
-    teleop_keys: dict[str, str] = field(
-        default_factory=lambda: {
-            "forward": "i",
-            "backward": "k",
-            "rotate_left": "u",
-            "rotate_right": "o",
-            "speed_up": "n",
-            "speed_down": "m",
-            "quit": "b",
-        }
-    )

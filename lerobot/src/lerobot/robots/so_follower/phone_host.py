@@ -14,8 +14,7 @@ import threading
 import time
 from contextlib import contextmanager
 
-from lerobot.motors import Motor, MotorCalibration, MotorNormMode
-from lerobot.motors.feetech import FeetechMotorsBus
+from lerobot.motors import Motor, MotorCalibration, SerialMotorsBus
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +26,20 @@ MOTOR_NAMES = (
     "wrist_roll",
     "gripper",
 )
+
+
+# Feetech registers hold the sign in the top bit, not in two's complement. The phone sends and
+# expects the register as it is; `SerialMotorsBus` leaves this conversion to rustypot.
+_SIGN_BIT = 0x8000
+
+
+def _decode_sign(raw: int) -> int:
+    return -(raw & ~_SIGN_BIT) if raw & _SIGN_BIT else raw
+
+
+def _encode_sign(value: int) -> int:
+    magnitude = min(abs(value), _SIGN_BIT - 1)
+    return magnitude | _SIGN_BIT if value < 0 else magnitude
 
 
 class PhoneHostBus:
@@ -44,7 +57,8 @@ class PhoneHostBus:
         self.obs_port = 9102
         self.motors = motors
         self.calibration = calibration
-        self._codec = FeetechMotorsBus(port="/dev/null", motors=motors, calibration=calibration)
+        # Only for names, ids and normalisation: its port is never opened.
+        self._codec = SerialMotorsBus(port="/dev/null", motors=motors, calibration=calibration)
         self._raw = [0] * 6
         self._vel = [0, 0]
         self._stamp = 0.0
@@ -107,8 +121,8 @@ class PhoneHostBus:
             if now - self._stale_warn_at > 1.0:
                 self._stale_warn_at = now
                 logger.warning("phone arm observation is %.0fms old, reusing it", age_ms)
-        decoded = self._codec._decode_sign(data_name, raw)
-        if normalize and data_name in self._codec.normalized_data:
+        decoded = {i: _decode_sign(v) for i, v in raw.items()}
+        if normalize and data_name.lower() in self._codec.normalized_data:
             decoded = self._codec._normalize(decoded)
         named = {self._codec._id_to_name(i): v for i, v in decoded.items()}
         if motors:
@@ -145,12 +159,12 @@ class PhoneHostBus:
         if data_name == "Goal_Position":
             if normalize:
                 ids_values = self._codec._unnormalize(ids_values)
-            encoded = self._codec._encode_sign(data_name, {i: int(v) for i, v in ids_values.items()})
-            self._send({"pos": [int(encoded[i]) for i in range(1, 7)]})
+            encoded = {i: _encode_sign(int(v)) for i, v in ids_values.items()}
+            self._send({"pos": [encoded[i] for i in range(1, 7)]})
             return
         if data_name == "Goal_Velocity":
-            encoded = self._codec._encode_sign(data_name, {i: int(v) for i, v in ids_values.items()})
-            self._send({"vel": [int(encoded.get(7, 0)), int(encoded.get(8, 0))]})
+            encoded = {i: _encode_sign(int(v)) for i, v in ids_values.items()}
+            self._send({"vel": [encoded.get(7, 0), encoded.get(8, 0)]})
             return
         logger.debug("ignore phone host write %s", data_name)
 
@@ -165,6 +179,10 @@ class PhoneHostBus:
 
     def configure_motors(self) -> None:
         return None
+
+    def set_operating_mode(self, *args, **kwargs) -> None:
+        """The phone sets the modes itself."""
+        del args, kwargs
 
     def write(self, *args, **kwargs) -> None:
         del args, kwargs
@@ -211,10 +229,15 @@ class PhoneHostBus:
 
 
 def is_phone_host_port(port: str) -> bool:
+    """Whether the servos are behind the phone's 30 Hz loop (`host://<phone-ip>`).
+
+    Raises:
+        ValueError: For a raw TCP port. `SerialMotorsBus` cannot open one since LeRobot 0.7:
+            rustypot needs a real serial port.
+    """
+    if port.startswith(("socket://", "tcp://")):
+        raise ValueError(
+            f"Raw TCP servo ports ({port}) worked up to LeRobot 0.6.1. Use host://<phone-ip> for the "
+            "adapter that the phone drives, or a serial port of this computer."
+        )
     return port.startswith("host://")
-
-
-def make_follower_bus(port: str, motors: dict[str, Motor], calibration):
-    if is_phone_host_port(port):
-        return PhoneHostBus(port, motors, calibration)
-    return FeetechMotorsBus(port=port, motors=motors, calibration=calibration)

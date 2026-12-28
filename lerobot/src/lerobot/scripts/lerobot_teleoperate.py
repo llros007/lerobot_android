@@ -67,6 +67,16 @@ lerobot-teleoperate \
   --display_data=true
 ```
 
+Example driving a mobile robot's base from the keyboard, with no leader arm (the arm holds its position):
+
+```shell
+lerobot-teleoperate \
+  --robot.type=lekiwi_client \
+  --robot.remote_ip=172.18.134.136 \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard
+```
+
 """
 
 import logging
@@ -92,17 +102,23 @@ from lerobot.robots import (  # noqa: F401
     bi_rebot_b601_follower,
     bi_so_follower,
     bi_xlerobot,
-    xlerobot,
+    bi_yam_follower,
+    check_control_rate,
     earthrover_mini_plus,
+    episode_ended,
     hope_jr,
     koch_follower,
+    lekiwi,
     make_robot_from_config,
     omx_follower,
     openarm_follower,
-    reachy2,
     rebot_b601_follower,
+    sim_robot,
     so_follower,
+    start_episode,
     unitree_g1 as unitree_g1_robot,
+    xlerobot,
+    yam_follower,
 )
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
@@ -111,6 +127,7 @@ from lerobot.teleoperators import (  # noqa: F401
     bi_openarm_mini,
     bi_rebot_102_leader,
     bi_so_leader,
+    composite,
     gamepad,
     homunculus,
     keyboard,
@@ -119,13 +136,12 @@ from lerobot.teleoperators import (  # noqa: F401
     omx_leader,
     openarm_leader,
     openarm_mini,
-    reachy2_teleoperator,
     rebot_102_leader,
     so_leader,
     unitree_g1,
 )
+from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.import_utils import register_third_party_plugins
-from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.utils import init_logging, move_cursor_up
 from lerobot.utils.visualization_utils import (
     init_visualization,
@@ -136,7 +152,6 @@ from lerobot.utils.visualization_utils import (
 
 @dataclass
 class TeleoperateConfig:
-    # TODO: pepijn, steven: if more robots require multiple teleoperators (like lekiwi) its good to make this possibele in teleop.py and record.py with List[Teleoperator]
     teleop: TeleoperatorConfig
     robot: RobotConfig
     # Limit the maximum frames per second.
@@ -166,7 +181,6 @@ def teleop_loop(
     display_mode: str = "rerun",
     duration: float | None = None,
     display_compressed_images: bool = False,
-    keyboard: Teleoperator | None = None,
 ):
     """
     This function continuously reads actions from a teleoperation device, processes them through optional
@@ -185,64 +199,73 @@ def teleop_loop(
         teleop_action_processor: An optional pipeline to process raw actions from the teleoperator.
         robot_action_processor: An optional pipeline to process actions before they are sent to the robot.
         robot_observation_processor: An optional pipeline to process raw observations from the robot.
-        keyboard: Optional keyboard teleop for mobile-base robots (xlerobot / lekiwi).
     """
 
     display_len = max(len(key) for key in robot.action_features)
+    # Teleoperation writes no dataset, so a missed deadline costs control smoothness
+    # only.  The live readout below is the instantaneous rate; the timer adds the
+    # warning when the loop cannot keep up and the summary of where the time went.
+    timer = CycleTimer(fps, records_data=False)
     start = time.perf_counter()
-    while True:
-        loop_start = time.perf_counter()
+    try:
+        while True:
+            timer.tick()
+            loop_start = time.perf_counter()  # for the live readout below
 
-        # Get robot observation
-        # Not really needed for now other than for visualization
-        # teleop_action_processor can take None as an observation
-        # given that it is the identity processor as default
-        obs = robot.get_observation()
+            with timer.section("observe"):
+                obs = robot.get_observation()
 
-        if robot.name == "unitree_g1":
-            teleop.send_feedback(obs)
+                if robot.name == "unitree_g1":
+                    teleop.send_feedback(obs)
 
-        # Get teleop action (optional keyboard for mobile base: xlerobot / lekiwi / …)
-        raw_action = teleop.get_action()
-        if keyboard is not None and hasattr(robot, "_from_keyboard_to_base_action"):
-            base_action = robot._from_keyboard_to_base_action(keyboard.get_action())
-            raw_action = {**raw_action, **base_action}
+            with timer.section("teleop"):
+                # Get teleop action
+                raw_action = teleop.get_action()
 
-        # Process teleop action through pipeline
-        teleop_action = teleop_action_processor((raw_action, obs))
+                # Process teleop action through pipeline
+                teleop_action = teleop_action_processor((raw_action, obs))
 
-        # Process action for robot through pipeline
-        robot_action_to_send = robot_action_processor((teleop_action, obs))
+                # Process action for robot through pipeline
+                robot_action_to_send = robot_action_processor((teleop_action, obs))
 
-        # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
-        _ = robot.send_action(robot_action_to_send)
+            with timer.section("send"):
+                # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
+                _ = robot.send_action(robot_action_to_send)
 
-        if display_data:
-            # Process robot observation through pipeline
-            obs_transition = robot_observation_processor(obs)
+            # A sim robot stops when its episode ends: start a new one, without counting the reset as loop time.
+            if episode_ended(robot):
+                start_episode(robot)
+                timer.restart()
 
-            log_visualization_data(
-                display_mode,
-                observation=obs_transition,
-                action=teleop_action,
-                compress_images=display_compressed_images,
-            )
+            if display_data:
+                with timer.section("telemetry"):
+                    # Process robot observation through pipeline
+                    obs_transition = robot_observation_processor(obs)
 
-            print("\n" + "-" * (display_len + 10))
-            print(f"{'NAME':<{display_len}} | {'NORM':>7}")
-            # Display the final robot action that was sent
-            for motor, value in robot_action_to_send.items():
-                print(f"{motor:<{display_len}} | {value:>7.2f}")
-            move_cursor_up(len(robot_action_to_send) + 3)
+                    log_visualization_data(
+                        display_mode,
+                        observation=obs_transition,
+                        action=teleop_action,
+                        compress_images=display_compressed_images,
+                    )
 
-        dt_s = time.perf_counter() - loop_start
-        precise_sleep(max(1 / fps - dt_s, 0.0))
-        loop_s = time.perf_counter() - loop_start
-        print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
-        move_cursor_up(1)
+                    print("\n" + "-" * (display_len + 10))
+                    print(f"{'NAME':<{display_len}} | {'NORM':>7}")
+                    # Display the final robot action that was sent
+                    for motor, value in robot_action_to_send.items():
+                        print(f"{motor:<{display_len}} | {value:>7.2f}")
+                    move_cursor_up(len(robot_action_to_send) + 3)
 
-        if duration is not None and time.perf_counter() - start >= duration:
-            return
+            timer.wait()
+            loop_s = time.perf_counter() - loop_start
+            print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
+            move_cursor_up(1)
+
+            if duration is not None and time.perf_counter() - start >= duration:
+                return
+    finally:
+        # In `finally` so ^C — how a teleop session normally ends — still reports.
+        timer.log_run_summary()
 
 
 @parser.wrap()
@@ -259,31 +282,16 @@ def teleoperate(cfg: TeleoperateConfig):
         else cfg.display_compressed_images
     )
 
-    teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
-    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
-
-    # Mobile bases (xlerobot / bi_xlerobot / lekiwi): arm teleop + keyboard for wheels.
-    keyboard = None
-    if hasattr(robot, "_from_keyboard_to_base_action"):
-        from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
-
-        keyboard = KeyboardTeleop(KeyboardTeleopConfig(id=f"{robot.id}_keyboard"))
-        keys = getattr(robot, "teleop_keys", None) or {}
-        logging.info(
-            "Keyboard base control enabled: forward=%s backward=%s rotate_left=%s "
-            "rotate_right=%s speed_up=%s speed_down=%s (focus this terminal)",
-            keys.get("forward", "i"),
-            keys.get("backward", "k"),
-            keys.get("rotate_left", "u"),
-            keys.get("rotate_right", "o"),
-            keys.get("speed_up", "n"),
-            keys.get("speed_down", "m"),
-        )
+    check_control_rate(robot, cfg.fps, "--fps")
+    teleop = make_teleoperator_from_config(
+        cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", "")
+    )
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors(
+        teleop, robot
+    )
 
     teleop.connect()
-    if keyboard is not None:
-        keyboard.connect()
     robot.connect()
 
     try:
@@ -298,7 +306,6 @@ def teleoperate(cfg: TeleoperateConfig):
             robot_action_processor=robot_action_processor,
             robot_observation_processor=robot_observation_processor,
             display_compressed_images=display_compressed_images,
-            keyboard=keyboard,
         )
     except KeyboardInterrupt:
         pass
@@ -306,8 +313,6 @@ def teleoperate(cfg: TeleoperateConfig):
         if cfg.display_data:
             shutdown_visualization(cfg.display_mode)
         teleop.disconnect()
-        if keyboard is not None and keyboard.is_connected:
-            keyboard.disconnect()
         robot.disconnect()
 
 
